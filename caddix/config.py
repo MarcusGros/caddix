@@ -1,3 +1,4 @@
+import inspect
 import threading
 from types import MappingProxyType
 
@@ -13,7 +14,8 @@ class Configs:
     Profiles are stored by name and used by :class:`caddix.DatabaseSession`.
     Each name can be registered only once; its connection pool belongs to
     that single registration. No connection is opened during registration.
-    If ``databasename`` is None, no profile is registered.
+    ``Setup()`` without any arguments registers nothing and only gives read
+    access to the profiles; passing settings without ``databasename`` raises.
 
     :param databasename: PostgreSQL database name.
     :param username: Database user; None uses libpq's default.
@@ -39,7 +41,8 @@ class Configs:
     :param pre_ping: If true, test each pooled connection with ``SELECT 1`` before
         handing it out and replace it if the server has closed it. Costs one round
         trip per session; default False.
-    :raises CaddixSessionError: If a profile with this name is already registered.
+    :raises CaddixSessionError: If a profile with this name is already registered,
+        or if settings are given without ``databasename``.
     :ivar configs: Read-only view of the profile names and their connection
         settings; each profile is read-only as well. Profiles can only be added
         through ``Setup(...)``.
@@ -53,11 +56,18 @@ class Configs:
                  application_name='python', ttl=10, max_connections=10,
                  default_rowfactory=dict_row, cursor_factory=None, client_encoding=None,
                  options=None, pre_ping=False):
+        if databasename is None:
+            given = locals()
+            changed = [key for key, param in inspect.signature(Configs.__init__).parameters.items()
+                       if key not in ('self', 'databasename') and given[key] != param.default]
+            if changed:
+                raise CaddixSessionError(
+                    f"databasename is required to register a profile (got {', '.join(changed)} without it)"
+                )
+            return
+
         if cursor_factory is not None:
             default_rowfactory = cursor_factory
-
-        if databasename is None:
-            return
         with self._lock:
             if name in self._configs:
                 raise CaddixSessionError(

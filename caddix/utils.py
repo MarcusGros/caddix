@@ -1,6 +1,28 @@
 from typing import Any, Sequence
 from psycopg import sql
 
+from .errors import CaddixSessionError
+
+
+def split_names(value: Sequence[str] | str, argname: str) -> list[str]:
+    """Normalize column names given as a sequence or a comma-separated string.
+
+    :raises CaddixSessionError: For a set, whose order is undefined.
+    """
+    if isinstance(value, (set, frozenset)):
+        raise CaddixSessionError(
+            f"{argname} must be a list, tuple or comma-separated string; a set has no defined order"
+        )
+    if isinstance(value, str):
+        return [c.strip() for c in value.split(',') if c.strip()]
+    return [str(c) for c in value]
+
+
+def _sql_names(names: list[str]) -> sql.Composable:
+    if names == ['*']:
+        return sql.SQL('*')
+    return sql.SQL(', ').join(map(sql.Identifier, names))
+
 
 def _sql_table(tablename: str) -> sql.Identifier:
     return sql.Identifier(*tablename.split('.')) if '.' in tablename else sql.Identifier(tablename)
@@ -9,18 +31,22 @@ def _sql_table(tablename: str) -> sql.Identifier:
 def _sql_returning(returning: Any) -> sql.Composable | None:
     if not returning:
         return None
-    if isinstance(returning, str):
-        if returning.strip() == '*':
-            return sql.SQL('*')
-        if ',' in returning:
-            return sql.SQL(', ').join(sql.Identifier(c.strip()) for c in returning.split(',') if c.strip())
-        return sql.Identifier(returning.strip())
-    if isinstance(returning, (list, tuple, set)):
-        items = list(returning)
-        if len(items) == 1 and items[0] == '*':
-            return sql.SQL('*')
-        return sql.SQL(', ').join(sql.Identifier(str(c)) for c in items)
+    if isinstance(returning, (str, list, tuple, set, frozenset)):
+        return _sql_names(split_names(returning, 'returning'))
     return sql.Identifier(str(returning))
+
+
+def _call_args(args, kwargs) -> tuple[sql.Composable, dict[str, Any]]:
+    """Positional arguments as %(aN)s, keyword arguments as name => %(kwN)s."""
+    items = []
+    params = {}
+    for i, val in enumerate(args):
+        params[f"a{i}"] = val
+        items.append(sql.SQL("%({})s").format(sql.SQL(f"a{i}")))
+    for i, (name, val) in enumerate(kwargs.items()):
+        params[f"kw{i}"] = val
+        items.append(sql.SQL("{} => %({})s").format(sql.Identifier(name), sql.SQL(f"kw{i}")))
+    return sql.SQL(', ').join(items), params
 
 
 def build_where_clause(kwargs: dict[str, Any], prefix: str = 'w') -> tuple[sql.Composable | None, dict[str, Any]]:
@@ -85,66 +111,23 @@ def get_column_names(db, tablename: str) -> list[str]:
 
 
 def build_call_func_query(con, funcname: str, as_table: bool = True, *args, **kwargs):
-    fn_sql = _sql_table(funcname)
-    arg_items = []
-    safe_params = {}
-
-    for i, val in enumerate(args):
-        safe_key = f"a{i}"
-        safe_params[safe_key] = val
-        arg_items.append(sql.SQL("%({})s").format(sql.SQL(safe_key)))
-
-    for i, (k, val) in enumerate(kwargs.items()):
-        safe_key = f"kw{i}"
-        safe_params[safe_key] = val
-        arg_items.append(sql.SQL("{} => %({})s").format(sql.Identifier(k), sql.SQL(safe_key)))
-
-    args_sql = sql.SQL(', ').join(arg_items)
-    if as_table:
-        query = sql.SQL("SELECT * FROM {fn}({args})").format(fn=fn_sql, args=args_sql)
-    else:
-        query = sql.SQL("SELECT {fn}({args})").format(fn=fn_sql, args=args_sql)
-
-    return query.as_string(con), safe_params
+    args_sql, params = _call_args(args, kwargs)
+    template = "SELECT * FROM {fn}({args})" if as_table else "SELECT {fn}({args})"
+    query = sql.SQL(template).format(fn=_sql_table(funcname), args=args_sql)
+    return query.as_string(con), params
 
 
 def build_call_proc_query(con, procname: str, *args, **kwargs):
-    proc_sql = _sql_table(procname)
-    arg_items = []
-    safe_params = {}
-
-    for i, val in enumerate(args):
-        safe_key = f"a{i}"
-        safe_params[safe_key] = val
-        arg_items.append(sql.SQL("%({})s").format(sql.SQL(safe_key)))
-
-    for i, (k, val) in enumerate(kwargs.items()):
-        safe_key = f"kw{i}"
-        safe_params[safe_key] = val
-        arg_items.append(sql.SQL("{} => %({})s").format(sql.Identifier(k), sql.SQL(safe_key)))
-
-    args_sql = sql.SQL(', ').join(arg_items)
-    query = sql.SQL("CALL {proc}({args})").format(proc=proc_sql, args=args_sql)
-
-    return query.as_string(con), safe_params
+    args_sql, params = _call_args(args, kwargs)
+    query = sql.SQL("CALL {proc}({args})").format(proc=_sql_table(procname), args=args_sql)
+    return query.as_string(con), params
 
 
 def build_select_query(con, tablename: str, columns: Sequence[str] | str | None = None, **kwargs):
-    if columns is None or columns == ['*'] or columns == ('*',) or columns == '*':
-        cols_sql = sql.SQL('*')
-    elif isinstance(columns, str):
-        if ',' in columns:
-            cols_sql = sql.SQL(', ').join(sql.Identifier(c.strip()) for c in columns.split(',') if c.strip())
-        else:
-            cols_sql = sql.Identifier(columns.strip())
-    elif isinstance(columns, (list, tuple, set)):
-        items = list(columns)
-        if len(items) == 1 and items[0] == '*':
-            cols_sql = sql.SQL('*')
-        else:
-            cols_sql = sql.SQL(', ').join(map(sql.Identifier, items))
-    else:
-        cols_sql = sql.SQL('*')
+    names = ['*'] if columns is None else split_names(columns, 'columns')
+    if not names:
+        raise CaddixSessionError("columns must not be empty; use '*' for all columns")
+    cols_sql = _sql_names(names)
 
     query = sql.SQL("SELECT {cols} FROM {table}").format(
         cols=cols_sql,
@@ -269,12 +252,9 @@ def build_upsert_batch_query(con, tablename, columns, conflict_columns, update_c
     if update_columns is None or update_columns == '' or update_columns == []:
         action_sql = sql.SQL("DO NOTHING")
     else:
-        if update_columns == '*' or (isinstance(update_columns, (list, tuple)) and len(update_columns) == 1 and update_columns[0] == '*'):
+        target_update_columns = split_names(update_columns, 'update_columns')
+        if target_update_columns == ['*']:
             target_update_columns = [col for col in columns if col not in conflict_columns]
-        elif isinstance(update_columns, str):
-            target_update_columns = [c.strip() for c in update_columns.split(',') if c.strip()]
-        else:
-            target_update_columns = list(update_columns)
 
         set_clause = sql.SQL(', ').join(
             [sql.SQL("{} = EXCLUDED.{}").format(sql.Identifier(col), sql.Identifier(col)) for col in target_update_columns]

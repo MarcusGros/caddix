@@ -102,9 +102,9 @@ When calling `select_all('users', columns=['id', 'name'], active=True, deleted_a
    - Otherwise, a secure parameter key (`w0`, `w1`, ...) is generated: `sql.SQL("{} = %(w0)s").format(sql.Identifier(col))`.
 4. The final query object is rendered via `query.as_string(con)` and executed with the parameter mapping dictionary.
 
-### 3.3 Python Reserved Keywords Handling (`__kwargs__`)
+### 3.3 Python Reserved Keywords Handling (`_strip_underscore`)
 Python syntax does not allow reserved keywords like `from`, `class`, or `type` as direct keyword arguments in function calls.
-`DatabaseSession.__kwargs__(kwargs)` inspects all passed keys:
+`DatabaseSession._strip_underscore(kwargs)` (formerly `__kwargs__`, still available as an alias) inspects all passed keys:
 - If a key starts with `_` (e.g. `_from`), the leading underscore is stripped (`from`) and mapped accordingly.
 - Only keyword arguments are stripped. Dicts (`values=`, `where=`, batch rows) are used verbatim; `DatabaseSession._merge_columns` combines a dict with stripped keywords and raises `CaddixSessionError` on a column given in both.
 

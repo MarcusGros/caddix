@@ -267,16 +267,32 @@ class TestBatchAndBulk(unittest.TestCase):
         with DatabaseSession() as db:
             self.assertCountEqual(db.select_list('test_batch_table', 'id'), [5, 3, 9, 10])
 
-    def test_insert_batch_missing_and_extra_keys(self):
-        # Columns come from the first row; missing keys become NULL, extra keys are ignored.
-        rows = [{'id': 1, 'code': 'a', 'label': 'first'}, {'id': 2, 'code': 'b', 'unknown': 'ignored'}]
+    def test_insert_batch_missing_keys_become_null(self):
+        # Columns come from the first row; later rows may omit keys
         with DatabaseSession() as db:
-            self.assertEqual(db.insert_batch('test_batch_table', rows), 2)
+            self.assertEqual(db.insert_batch('test_batch_table', [{'id': 1, 'code': 'a', 'label': 'first'},
+                                                                  {'id': 2, 'code': 'b'}]), 2)
             ret = db.insert_batch('test_batch_table', [{'id': 3, 'code': 'c', 'label': 'x'}, {'id': 4, 'code': 'd'}],
                                   returning=['id', 'label'])
             self.assertEqual(ret, [{'id': 3, 'label': 'x'}, {'id': 4, 'label': None}])
-            self.assertEqual(db.select_dict('test_batch_table', 'id', 'label'),
-                             {1: 'first', 2: None, 3: 'x', 4: None})
+            self.assertEqual(db.select_dict('test_batch_table', 'id', 'label'), {1: 'first', 2: None, 3: 'x', 4: None})
+
+    def test_batch_rejects_keys_missing_from_first_row(self):
+        # A later row with an extra key would silently lose data, so all batch methods refuse it
+        rows = [{'id': 1, 'code': 'a'}, {'id': 2, 'code': 'b', 'label': 'would be lost'}]
+        calls = [
+            lambda db: db.insert_batch('test_batch_table', rows),
+            lambda db: db.insert_batch('test_batch_table', rows, returning='id'),
+            lambda db: db.update_batch('test_batch_table', rows, ['code'], ['id']),
+            lambda db: db.upsert_batch('test_batch_table', rows, conflict_columns='id'),
+        ]
+        for call in calls:
+            with DatabaseSession() as db:
+                with self.assertRaises(caddix.CaddixSessionError) as ctx:
+                    call(db)
+                self.assertIn("'label'", str(ctx.exception))
+                self.assertIn('Row 1', str(ctx.exception))
+                self.assertIsNone(db.last_query)    # nothing was sent to the server
 
     def test_insert_batch_does_not_modify_input(self):
         rows = [{'id': 1, 'code': 'a'}, {'id': 2}]
@@ -305,6 +321,25 @@ class TestBatchAndBulk(unittest.TestCase):
             # Comma-separated strings, multi-column WHERE
             db.update_batch('test_batch_table', [{'id': 1, 'code': 'B', 'score': 7}], 'score', 'id, code')
             self.assertEqual(db.select_scalar('test_batch_table', 'score', id=1), 7)
+
+    def test_update_batch_star_with_string_where_is_not_a_substring_match(self):
+        with DatabaseSession() as db:
+            db.execute("CREATE TEMP TABLE tb_sub (id int primary key, i int, d int)")
+            db.insert('tb_sub', id=1, i=0, d=0)
+            # 'i' and 'd' are substrings of 'id' but must still be updated
+            db.update_batch('tb_sub', [{'id': 1, 'i': 5, 'd': 6}], '*', 'id')
+            self.assertEqual(db.select_one('tb_sub', columns='i, d', id=1), {'i': 5, 'd': 6})
+
+    def test_column_sets_are_rejected(self):
+        with DatabaseSession() as db:
+            for call in (lambda: db.update_batch('test_batch_table', [{'id': 1, 'code': 'x'}], {'code'}, ['id']),
+                         lambda: db.update_batch('test_batch_table', [{'id': 1, 'code': 'x'}], ['code'], {'id'}),
+                         lambda: db.upsert_batch('test_batch_table', [{'id': 1}], conflict_columns={'id'}),
+                         lambda: db.upsert_batch('test_batch_table', [{'id': 1, 'code': 'x'}], conflict_columns='id',
+                                                 update_columns={'code'}),
+                         lambda: db.insert_batch('test_batch_table', [{'id': 1}], returning={'id'})):
+                with self.assertRaises(caddix.CaddixSessionError):
+                    call()
 
     def test_update_batch_rejects_columns_missing_from_first_row(self):
         with DatabaseSession() as db:

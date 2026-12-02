@@ -68,7 +68,7 @@ caddix.Setup(
 
 ### Registration rules:
 - Each `name` can be registered only once. A second `Setup` call with an existing name raises `CaddixSessionError`, even with identical settings, because each profile owns exactly one connection pool.
-- `Setup(...)` without `databasename` registers nothing.
+- `Setup()` without any arguments registers nothing and only gives read access (see below). Passing settings without `databasename` raises `CaddixSessionError`.
 - A `Setup` instance supports read access to all profiles (`setup['name']`, `'name' in setup`, `len(setup)`, `setup.get('name')`). Item assignment (`setup['name'] = {...}`) raises `CaddixSessionError`.
 - `Setup.configs` is a read-only view of all profiles, and each profile in it is read-only too. Writes raise `TypeError` (assignment) or `AttributeError` (`pop`, `update`, ...).
 
@@ -84,6 +84,8 @@ pool = caddix.PGPool(configname='default')
 
 ### Attributes & Methods:
 On creation, a `PGPool` takes an idle connection from the profile's queue. Candidates that are closed or broken, older than `ttl`, cannot be rolled back to idle, or (with `pre_ping=True`) fail `SELECT 1` are closed and skipped. If none is usable, a new connection is opened; the pool never waits.
+
+An unknown profile name raises `CaddixSessionError`, as in `DatabaseSession`.
 
 - `configname`: Name of the configuration profile in use.
 - `con`: The active `psycopg.Connection` instance.
@@ -199,6 +201,8 @@ id_to_name = db.execute_fetchdict("SELECT id, name FROM users")
 
 Automatically builds and executes secure SELECT queries using `psycopg.sql.Identifier`.
 
+Column lists (`columns`, `returning`, `update_columns`, `where_columns`, `conflict_columns`) accept a list, a tuple or a comma-separated string. A `set` raises `CaddixSessionError`, because its order is undefined.
+
 All `select_*` methods accept `where: dict = None` in addition to keyword filters. `where` is used verbatim (no underscore stripping), so it can address columns such as `_intern`; a column given in both raises `CaddixSessionError`.
 
 > ℹ️ **Design & Query Scope**: The `select_*` helper methods are intentionally optimized for straightforward equality checks (`key=value`) and `IS NULL` tests (`key=None`). For advanced queries requiring comparisons (`>`, `<`, `>=`, `<=`, `!=`), set inclusion (`IN`), pattern matching (`LIKE`, `ILIKE`), boolean `OR` logic, explicit `ORDER BY`, or pagination (`LIMIT`/`OFFSET`), use the parameterized [Combined Execute & Fetch Methods](#combined-execute--fetch-methods) (e.g. `db.execute_fetchall(...)`). More expressive query builder capabilities may be considered in future releases without fixed timelines.
@@ -289,12 +293,12 @@ db.commit()
 
 ### Batch & Bulk Ingestion Methods
 
-High-performance bulk operations for large datasets. Row dicts are used verbatim; keys are never stripped of underscores.
+High-performance bulk operations for large datasets. Row dicts are used verbatim; keys are never stripped of underscores. Columns are taken from the first row: later rows may omit keys, but a key the first row lacks raises `CaddixSessionError` instead of being dropped silently.
 
 #### `insert_batch(tablename: str, values: list[dict], returning: str = None) -> int | list`
 Inserts multiple rows in a batch.
 - **Without `returning`**: Uses PostgreSQL's high-speed `COPY FROM STDIN` streaming protocol. Returns the count of inserted rows (`rowcount`).
-- **With `returning`**: Executes one `INSERT ... RETURNING` per row and returns all returned rows in input order. Missing keys become `NULL` and extra keys are ignored, as with COPY.
+- **With `returning`**: Executes one `INSERT ... RETURNING` per row and returns all returned rows in input order. Missing keys become `NULL`, as with COPY.
 
 ```python
 rows = [
@@ -421,8 +425,8 @@ print(desc['email']['type'])        # e.g. 'character varying(255)'
 print(desc['id']['primarykey'])     # True
 ```
 
-#### `DatabaseSession.__kwargs__(kwargs: dict) -> dict`
-Static helper method: Strips exactly one leading underscore from keyword argument names, allowing Python reserved keywords to be used as SQL column names (e.g. `_from` -> `from`, `_class` -> `class`). Names starting with `__` are unchanged. It is applied only to keyword arguments, never to `values=`, `where=` or batch row dicts.
+#### Underscore handling for keyword arguments
+Exactly one leading underscore is stripped from keyword argument names, allowing Python reserved keywords to be used as SQL column names (e.g. `_from` -> `from`, `_class` -> `class`). Names starting with `__` are unchanged. It is applied only to keyword arguments, never to `values=`, `where=` or batch row dicts. (The internal helper was renamed to `_strip_underscore`; the old name `DatabaseSession.__kwargs__` still works but is deprecated.)
 
 ---
 

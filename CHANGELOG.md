@@ -12,6 +12,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A profile name can be registered with `Setup` only once; a second call raises `CaddixSessionError`. Use a separate `name` per profile, and guard code that may run twice: `if 'x' not in caddix.Setup.configs: ...`
 - `Setup.configs` and its profiles are read-only; `Setup()[name] = ...` raises. Register profiles only via `Setup(...)`.
 - Dict keys are no longer stripped of a leading underscore (`update(values=...)`, batch rows). Only keyword arguments are (`_from=` → `from`). ([#6])
+- Batch methods raise `CaddixSessionError` if a later row has a key the first row lacks; before, that value was silently dropped. Put every column into the first row (`None` is fine).
+- Column lists given as a `set` raise `CaddixSessionError` (undefined order); use a list, tuple or string.
+- `Setup(...)` with settings but without `databasename` raises instead of silently registering nothing. `Setup()` without arguments still works for read access.
+- `PGPool` raises `CaddixSessionError` instead of `KeyError` for an unknown profile, like `DatabaseSession`.
 - Removed the unused `caddix.stores` module and `caddix.utils.simple_where_builder` / `simple_query_builder`.
 
 ### Added
@@ -25,7 +29,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `insert_batch()`, `update_batch()` and `upsert_batch()` with `returning` now return the rows; they always returned `[]` before.
 - `insert_batch(..., returning=...)` fills missing keys with NULL like the COPY path instead of failing.
 - A closed session can no longer commit or roll back a connection the pool has given to another session; calls after `close()` raise `CaddixSessionError`.
+- `update_batch(update_columns='*')` with `where_columns` as a string no longer skips columns whose names are part of it (e.g. `i` for `'id'`).
 - `exists()` on a missing table no longer discards uncommitted changes of the current transaction.
+
+### Deprecated
+- `DatabaseSession.__kwargs__`; it is now internal as `_strip_underscore`. See [#8] for further API cleanup planned for 2.0.
 
 ### Changed
 - Exceptions live in `caddix.errors`; `caddix.CaddixError` and `caddix.base.CaddixError` still work.
@@ -42,6 +50,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 [#5]: https://github.com/MarcusGros/caddix/issues/5
 [#6]: https://github.com/MarcusGros/caddix/issues/6
 [#7]: https://github.com/MarcusGros/caddix/issues/7
+[#8]: https://github.com/MarcusGros/caddix/issues/8
 
 ## [1.1.1] - 2026-11-24
 

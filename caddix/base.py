@@ -19,6 +19,7 @@ from .utils import (
     build_call_proc_query,
     _sql_table,
     _sql_returning,
+    split_names,
 )
 
 log = logging.getLogger('caddix')
@@ -99,13 +100,39 @@ class DatabaseSession:
             raise CaddixSessionError('The session is closed; open a new DatabaseSession.')
 
     @staticmethod
-    def __kwargs__(kwargs):
+    def _strip_underscore(kwargs):
+        """Remove exactly one leading underscore from keyword names (``_from`` -> ``from``).
+
+        Names starting with ``__`` are unchanged. Used only for keyword arguments.
+        """
         if not kwargs:
             return {}
         return {
             (k[1:] if k.startswith('_') and len(k) > 1 and not k.startswith('__') else k): v
             for k, v in kwargs.items()
         }
+
+    # Former name, kept for compatibility (planned removal: issue #8)
+    __kwargs__ = _strip_underscore
+
+    @staticmethod
+    def _batch_rows(values):
+        """Copy batch rows and take the columns from the first row.
+
+        :raises CaddixSessionError: If a later row has a key the first row lacks,
+            which would otherwise be dropped silently.
+        """
+        rows = [dict(v) for v in values]
+        columns = list(rows[0])
+        known = set(columns)
+        for index, row in enumerate(rows[1:], start=1):
+            extra = [key for key in row if key not in known]
+            if extra:
+                raise CaddixSessionError(
+                    f"Row {index} has keys missing from the first row: {extra}. "
+                    f"Columns are taken from the first row; add these keys there (None is allowed)."
+                )
+        return rows, columns
 
     def commit(self):
         """Commit the connection's current transaction; psycopg errors propagate.
@@ -139,7 +166,7 @@ class DatabaseSession:
         if args:
             params = args[0] if len(args) == 1 and isinstance(args[0], (tuple, list, dict)) else args
         else:
-            params = self.__kwargs__(kwargs) or None
+            params = self._strip_underscore(kwargs) or None
         self._log_query(params)
         try:
             if params is None:
@@ -293,7 +320,7 @@ class DatabaseSession:
 
         :raises CaddixSessionError: If a column is given in both forms.
         """
-        merged = self.__kwargs__(kwargs)
+        merged = self._strip_underscore(kwargs)
         if mapping:
             for col, val in mapping.items():
                 if col in merged:
@@ -449,8 +476,8 @@ class DatabaseSession:
 
         Mapping keys are used verbatim as column names (no underscore stripping).
 
-        Without ``returning``, COPY is used; missing keys become None and extra
-        keys are ignored. With ``returning``, one INSERT per row is executed and
+        Without ``returning``, COPY is used; missing keys become None. A key
+        that the first row lacks raises CaddixSessionError instead of being dropped. With ``returning``, one INSERT per row is executed and
         the returned rows of all of them are collected (same key handling).
         :returns: 0 for empty input, COPY rowcount without returning, otherwise
             the returned rows in input order. No commit is performed.
@@ -460,9 +487,7 @@ class DatabaseSession:
             return 0
         self._require_open()
 
-        clean_values = [dict(v) for v in values]
-        first_row = clean_values[0]
-        columns = list(first_row.keys())
+        clean_values, columns = self._batch_rows(values)
 
         ret_sql = _sql_returning(returning)
         if not ret_sql:
@@ -495,7 +520,7 @@ class DatabaseSession:
 
         query += sql.SQL(" RETURNING ") + ret_sql
 
-        # Same row shape as the COPY path: missing keys become NULL, extra keys are ignored
+        # Same row shape as the COPY path: missing keys become NULL
         rows = [{col: row.get(col) for col in columns} for row in clean_values]
         self.executemany(query, rows, returning=True)
         return self.fetchall_results()
@@ -516,23 +541,15 @@ class DatabaseSession:
         if not values:
             return 0
 
-        clean_values = [dict(v) for v in values]
-        first_row = clean_values[0]
+        clean_values, columns = self._batch_rows(values)
 
-        if update_columns == '*' or (isinstance(update_columns, (list, tuple)) and len(update_columns) == 1 and update_columns[0] == '*'):
-            target_update_columns = [col for col in first_row.keys() if col not in where_columns]
-        elif isinstance(update_columns, str):
-            target_update_columns = [c.strip() for c in update_columns.split(',') if c.strip()]
-        else:
-            target_update_columns = list(update_columns)
+        target_where_columns = split_names(where_columns, 'where_columns')
+        target_update_columns = split_names(update_columns, 'update_columns')
+        if target_update_columns == ['*']:
+            target_update_columns = [col for col in columns if col not in target_where_columns]
 
-        if isinstance(where_columns, str):
-            target_where_columns = [c.strip() for c in where_columns.split(',') if c.strip()]
-        else:
-            target_where_columns = list(where_columns)
-
-        for col in list(target_update_columns) + list(target_where_columns):
-            if col not in first_row:
+        for col in target_update_columns + target_where_columns:
+            if col not in columns:
                 raise CaddixSessionError(f'Column "{col}" not found in values')
 
         query = build_update_batch_query(
@@ -570,14 +587,8 @@ class DatabaseSession:
         if conflict_columns is None:
             raise CaddixSessionError('conflict_columns is required for upsert_batch')
 
-        clean_values = [dict(v) for v in values]
-        first_row = clean_values[0]
-        columns = list(first_row.keys())
-
-        if isinstance(conflict_columns, str):
-            target_conflict_columns = [c.strip() for c in conflict_columns.split(',') if c.strip()]
-        else:
-            target_conflict_columns = list(conflict_columns)
+        clean_values, columns = self._batch_rows(values)
+        target_conflict_columns = split_names(conflict_columns, 'conflict_columns')
 
         query = build_upsert_batch_query(
             self.con, tablename, columns, target_conflict_columns, update_columns=update_columns, returning=returning, check_changes=check_changes
@@ -605,7 +616,7 @@ class DatabaseSession:
         return self.call_func(funcname, *args, **kwargs)
 
     def _execute_func(self, funcname: str, as_table: bool, *args, **kwargs):
-        kwargs = self.__kwargs__(kwargs)
+        kwargs = self._strip_underscore(kwargs)
         query, params = build_call_func_query(self.con, funcname, as_table, *args, **kwargs)
         self.execute(query, **params)
 
@@ -654,7 +665,7 @@ class DatabaseSession:
             otherwise None. No commit is performed.
         :raises CaddixError: If execution fails.
         """
-        kwargs = self.__kwargs__(kwargs)
+        kwargs = self._strip_underscore(kwargs)
         query, params = build_call_proc_query(self.con, procname, *args, **kwargs)
         self.execute(query, **params)
         if self.cur.description:
@@ -665,7 +676,7 @@ class DatabaseSession:
         """Alias for ``call_proc`` with the same arguments and result."""
         return self.call_proc(procname, *args, **kwargs)
 
-    # ===== other helpful thinks =====
+    # ===== introspection =====
 
     def exists(self, tablename: str, where: dict[str, Any] | None = None, **kwargs) -> bool:
         """Return whether a row matches the ``select_all`` equality filters.

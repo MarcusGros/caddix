@@ -342,6 +342,23 @@ class TestCRUDOperations(unittest.TestCase):
                 db.execute("DROP SCHEMA crud_schema CASCADE")
                 db.commit()
 
+    def test_column_sets_and_empty_column_lists_are_rejected(self):
+        with DatabaseSession() as db:
+            with self.assertRaises(caddix.CaddixSessionError):
+                db.select_all('test_crud_table', columns={'name', 'price'})
+            with self.assertRaises(caddix.CaddixSessionError):
+                db.select_all('test_crud_table', columns=[])
+            with self.assertRaises(caddix.CaddixSessionError):
+                db.insert('test_crud_table', returning={'id'}, name='x')
+            self.assertIsNone(db.last_query)
+            # Tuples, lists and comma strings keep their order
+            for columns in (('price', 'name'), ['price', 'name'], 'price, name'):
+                self.assertEqual(list(db.select_one('test_crud_table', columns=columns, name='Pen X')), ['price', 'name'])
+
+    def test_legacy_kwargs_helper_name_still_works(self):
+        self.assertEqual(DatabaseSession.__kwargs__({'_from': 1, '__x': 2}), {'from': 1, '__x': 2})
+        self.assertIs(DatabaseSession.__kwargs__, DatabaseSession._strip_underscore)
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -80,7 +80,7 @@ graph TD
 
 ### 3.3 Query Security & Parameter Sanitization
 1. Python reserved keywords (e.g., `from`, `class`, `type`) can be passed with a leading underscore (e.g., `_from='user@example.com'`).
-2. `DatabaseSession.__kwargs__` strips the leading underscore, producing the proper column name `from`. This applies only to keyword arguments; `values=`, `where=` and batch row dicts are used verbatim, so real columns such as `_intern` can be addressed.
+2. `DatabaseSession._strip_underscore` strips the leading underscore, producing the proper column name `from`. This applies only to keyword arguments; `values=`, `where=` and batch row dicts are used verbatim, so real columns such as `_intern` can be addressed.
 3. `build_select_query` wraps table and column names in `psycopg.sql.Identifier` and uses numbered placeholders (`%(w0)s`, `%(w1)s`) for values, guaranteeing protection against SQL injection.
 
 ---
@@ -97,4 +97,4 @@ graph TD
 | **CRUD Operations** | `insert()`, `update()`, `delete()` | Standard insertion, update, and deletion operations with optional `RETURNING` support. `update()` and `delete()` without filters require `allow_all=True`. |
 | **High-Speed Bulk Ingestion** | `insert_batch()`, `update_batch()`, `upsert_batch()` | Fast batch execution leveraging `COPY FROM STDIN` streaming and atomic `ON CONFLICT DO UPDATE`. |
 | **Stored Functions & Procedures** | `call_func()`, `call_proc()`, `func_all()`, `func_one()`, `func_scalar()`, `func_many()`, `func_list()`, `func_dict()` | Native and secure execution of PostgreSQL stored routines with positional and named arguments. |
-| **Introspection & Utilities** | `exists()` (savepoint-protected inside transactions), `tabledesc()`, `__kwargs__()` | Fast row existence checks, schema introspection from system catalogs, and parameter sanitization. |
+| **Introspection & Utilities** | `exists()` (savepoint-protected inside transactions), `tabledesc()` | Fast row existence checks, schema introspection from system catalogs, and parameter sanitization. |

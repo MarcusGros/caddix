@@ -555,6 +555,8 @@ with caddix.DatabaseSession() as db:
     print(f"Successfully ingested {count} telemetry records.")
 ```
 
+Columns are taken from the first row. Later rows may leave keys out (they are stored as `NULL`), but a key that the first row does not have raises `CaddixSessionError`, so no value is dropped silently. Put every column into the first row, with `None` if needed.
+
 If you need returned IDs or values, pass `returning='id'`:
 ```python
 with caddix.DatabaseSession() as db:

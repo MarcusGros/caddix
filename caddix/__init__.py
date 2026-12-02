@@ -1,7 +1,3 @@
-#!/bin/python3
-# -*- coding: utf-8 -*-
-# vim: set fileencoding=utf-8 :
-
 """PostgreSQL sessions, configuration, connection pooling, and Psycopg row factories.
 
 Register a profile with :class:`Setup`, then use :class:`DatabaseSession` as a

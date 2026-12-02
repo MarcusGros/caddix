@@ -171,9 +171,11 @@ class TestConfigAndPool(unittest.TestCase):
         with caddix.DatabaseSession('pool_closed') as db:
             self.assertEqual(db.execute_fetchscalar("SELECT 1"), 1)
 
-    def test_unknown_profile_in_pool_raises_key_error(self):
-        with self.assertRaises(KeyError):
-            PGPool('no_such_profile_for_pool')
+    def test_unknown_profile_raises_session_error_everywhere(self):
+        for factory in (PGPool, caddix.DatabaseSession):
+            with self.assertRaises(caddix.CaddixSessionError) as ctx:
+                factory('no_such_profile_for_pool')
+            self.assertIn('no_such_profile_for_pool', str(ctx.exception))
 
     def test_pool_thread_safety(self):
         fresh_setup(name='pool_thread_test', databasename='caddix', hostname='localhost', username='caddix',
@@ -215,11 +217,19 @@ class TestConfigAndPool(unittest.TestCase):
         with caddix.DatabaseSession('dup_profile') as db:
             self.assertIs(db.con, pooled)
 
-    def test_setup_without_databasename_registers_nothing(self):
-        before = len(Configs.configs)
-        caddix.Setup(name='no_db_profile')
-        self.assertNotIn('no_db_profile', Configs.configs)
-        self.assertEqual(len(Configs.configs), before)
+    def test_setup_without_databasename(self):
+        before = dict(Configs.configs)
+        # Without any arguments: read-only accessor, nothing registered
+        accessor = caddix.Setup()
+        self.assertEqual(len(accessor), len(before))
+        self.assertEqual(dict(Configs.configs), before)
+        # Settings without databasename are a configuration error, not a silent no-op
+        for kwargs in ({'name': 'no_db_profile'}, {'hostname': 'db.example'}, {'port': 5433}, {'pre_ping': True}):
+            with self.assertRaises(caddix.CaddixSessionError) as ctx:
+                caddix.Setup(**kwargs)
+            self.assertIn(next(iter(kwargs)), str(ctx.exception))
+        self.assertEqual(dict(Configs.configs), before)
+
     def _terminate_backend(self, profile, pid):
         # Simulates a server restart / idle timeout for one pooled connection
         with psycopg.connect(Configs.configs[profile]['dsn']) as admin:

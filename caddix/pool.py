@@ -5,6 +5,7 @@ import psycopg
 from psycopg.pq import TransactionStatus
 
 from .config import Configs
+from .errors import CaddixSessionError
 
 
 class PGPool:
@@ -21,7 +22,8 @@ class PGPool:
     ``pre_ping=True`` in the profile, each candidate is also tested with
     ``SELECT 1``. If no usable idle connection is left, a new one is opened.
 
-    :param configname: Registered profile name. An unknown name raises KeyError.
+    :param configname: Registered profile name.
+    :raises CaddixSessionError: If the profile is not registered.
     :raises psycopg.Error: If opening a new connection fails; errors are not wrapped.
 
     :ivar configname: The name of the configuration to use for the database connection.
@@ -40,7 +42,9 @@ class PGPool:
     def __init__(self, configname='default'):
         self.configname = configname
         if configname not in Configs.configs:
-            raise KeyError(f"Database configuration '{configname}' not found. Please register it via caddix.Setup(...) first.")
+            raise CaddixSessionError(
+                f"Database configuration '{configname}' not found. Please register it via caddix.Setup(...) first."
+            )
         cnf = Configs.configs[configname]
         dsn = cnf['dsn']
         ttl = cnf.get('ttl', 10)
