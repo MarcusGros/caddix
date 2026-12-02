@@ -29,6 +29,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `insert_batch()`, `update_batch()` and `upsert_batch()` with `returning` now return the rows; they always returned `[]` before.
 - `insert_batch(..., returning=...)` fills missing keys with NULL like the COPY path instead of failing.
 - A closed session can no longer commit or roll back a connection the pool has given to another session; calls after `close()` raise `CaddixSessionError`.
+- `tabledesc()` returned duplicate rows for columns with several constraints (always on PostgreSQL 18, where NOT NULL is a constraint), and in `asdict` mode could report a primary key as `primarykey: False`. It now returns one row per column and also describes partitioned tables.
 - `update_batch(update_columns='*')` with `where_columns` as a string no longer skips columns whose names are part of it (e.g. `i` for `'id'`).
 - `exists()` on a missing table no longer discards uncommitted changes of the current transaction.
 

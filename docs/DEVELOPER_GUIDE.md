@@ -163,6 +163,9 @@ Use a dedicated disposable test database, never a database containing valuable d
 # Run full test suite with pytest:
 uv run pytest
 
+# Run it against another local server on localhost, e.g. a PostgreSQL 18 test cluster on port 5518:
+CADDIX_TEST_PORT=5518 uv run pytest
+
 # Or run with standard unittest:
 uv run python -m unittest discover -s Tests
 ```

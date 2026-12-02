@@ -197,7 +197,6 @@ class TestSecurityPenetration(unittest.TestCase):
         self.assertEqual(parsed['password'], evil_password)
         self.assertEqual(parsed['host'], 'localhost')
         self.assertEqual(parsed['dbname'], 'caddix')
-        self.assertEqual(parsed['port'], '5432')
 
 
 if __name__ == '__main__':

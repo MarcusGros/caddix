@@ -172,6 +172,26 @@ class TestSessionBasics(unittest.TestCase):
             desc_rows = db.tabledesc('test_session_table', asdict=False)
             self.assertEqual([r['name'] for r in desc_rows], ['id', 'title', 'is_active', 'score', 'notes'])
             self.assertEqual(db.tabledesc('no_such_table'), [])
+
+    def test_tabledesc_one_row_per_column_with_several_constraints(self):
+        # PostgreSQL 18 stores NOT NULL as constraints, and a column can be key and foreign key at once;
+        # neither may duplicate rows or make the dict result depend on row order.
+        with DatabaseSession() as db:
+            db.execute("DROP TABLE IF EXISTS td_child, td_parent CASCADE")
+            db.execute("CREATE TABLE td_parent (id int PRIMARY KEY, code text UNIQUE NOT NULL)")
+            db.execute("CREATE TABLE td_child (id int PRIMARY KEY REFERENCES td_parent (id), "
+                       "code text NOT NULL UNIQUE REFERENCES td_parent (code), gone int, note text DEFAULT 'x')")
+            db.execute("ALTER TABLE td_child DROP COLUMN gone")
+            rows = db.tabledesc('td_child')
+            self.assertEqual([r['name'] for r in rows], ['id', 'code', 'note'])
+            flags = {r['name']: (r['primarykey'], r['uniquekey'], r['foreignkey'], r['notnull']) for r in rows}
+            self.assertEqual(flags, {'id': (True, False, True, True),
+                                     'code': (False, True, True, True),
+                                     'note': (False, False, False, False)})
+            self.assertEqual(db.tabledesc('td_child', asdict=True)['note']['default'], "'x'::text")
+            # Partitioned tables are described too
+            db.execute("CREATE TABLE td_part (id int, at date) PARTITION BY RANGE (at)")
+            self.assertEqual([r['name'] for r in db.tabledesc('public.td_part')], ['id', 'at'])
             self.assertEqual(db.tabledesc('no_such_table', asdict=True), {})
 
     def test_exists_missing_table_keeps_uncommitted_changes(self):

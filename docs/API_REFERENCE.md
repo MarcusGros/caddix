@@ -414,7 +414,7 @@ if db.exists('users', email='alice@example.com'):
 ```
 
 #### `tabledesc(tablename: str, asdict: bool = False) -> list | dict`
-Retrieves column metadata for a table directly from PostgreSQL system catalogs.
+Retrieves column metadata for an ordinary or partitioned table directly from PostgreSQL system catalogs. Returns exactly one entry per column in column order; dropped columns are excluded.
 - Provides column name, type, length, nullability, primary key, unique constraint, foreign key, and default values.
 - `asdict=True`: Returns a dictionary indexed by column names.
 - `asdict=False`: Returns a list of column metadata dictionaries.

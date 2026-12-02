@@ -1,3 +1,4 @@
+import os
 import queue
 
 import psycopg
@@ -26,4 +27,7 @@ def fresh_setup(name='default', **kwargs):
             pass
     # Configs.configs is read-only; tests reach into the private store on purpose.
     Configs._configs.pop(name, None)
+    # CADDIX_TEST_PORT runs the suite against another local server, e.g. a PostgreSQL 18 test cluster
+    if 'hostname' in kwargs and 'port' not in kwargs and os.environ.get('CADDIX_TEST_PORT'):
+        kwargs['port'] = int(os.environ['CADDIX_TEST_PORT'])
     return caddix.Setup(name=name, **kwargs)

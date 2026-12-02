@@ -721,34 +721,38 @@ class DatabaseSession:
         :param asdict: Return metadata keyed by column name instead of rows.
         :returns: Dict rows with name, type, length, notnull, primarykey,
             uniquekey, foreignkey and default; or a dict keyed by name with
-            those fields except name. No matches yield [] or {}. Catalog joins
-            can produce multiple rows per column; dict mode keeps the last.
+            those fields except name. Exactly one row per column, in column
+            order; dropped columns are excluded. No matches yield [] or {}.
         :raises CaddixError: If the catalog query fails.
         """
         factory = self.cur.row_factory
         try:
             self.cur.row_factory = dict_row
             self.execute("""
-                         SELECT f.attname                                                            AS name,
-                                pg_catalog.format_type(f.atttypid, f.atttypmod)                      AS type,
-                                CASE WHEN f.attlen > -1 THEN f.attlen END                            AS length,
-                                f.attnotnull                                                         AS notnull,
-                                CASE WHEN p.contype = 'p' THEN true ELSE false END                   AS primarykey,
-                                CASE WHEN p.contype = 'u' THEN true ELSE false END                   AS uniquekey,
-                                CASE WHEN p.contype = 'f' THEN true ELSE false end                   AS foreignkey,
-                                CASE WHEN f.atthasdef = 't' THEN pg_get_expr(d.adbin, d.adrelid) END AS default
-                         FROM pg_attribute f
-                                  JOIN pg_class c ON c.oid = f.attrelid
-                                  JOIN pg_type t ON t.oid = f.atttypid
-                                  LEFT JOIN pg_attrdef d ON d.adrelid = c.oid AND d.adnum = f.attnum
-                                  LEFT JOIN pg_namespace n ON n.oid = c.relnamespace
-                                  LEFT JOIN pg_constraint p ON p.conrelid = c.oid AND f.attnum = ANY (p.conkey)
-                                  LEFT JOIN pg_class AS g ON p.confrelid = g.oid
-                         WHERE c.relkind = 'r'::char
-                           AND concat(n.nspname || '.' || c.relname) in (concat('public.' || %(tablename)s), %(tablename)s)
-                           AND f.attnum > 0
-                         ORDER BY f.attnum
-                         """, tablename=tablename)
+                SELECT f.attname                                          AS name,
+                       pg_catalog.format_type(f.atttypid, f.atttypmod)    AS type,
+                       CASE WHEN f.attlen > -1 THEN f.attlen END          AS length,
+                       f.attnotnull                                       AS notnull,
+                       EXISTS (SELECT 1 FROM pg_catalog.pg_constraint p
+                               WHERE p.conrelid = c.oid AND p.contype = 'p'
+                                 AND f.attnum = ANY (p.conkey))           AS primarykey,
+                       EXISTS (SELECT 1 FROM pg_catalog.pg_constraint p
+                               WHERE p.conrelid = c.oid AND p.contype = 'u'
+                                 AND f.attnum = ANY (p.conkey))           AS uniquekey,
+                       EXISTS (SELECT 1 FROM pg_catalog.pg_constraint p
+                               WHERE p.conrelid = c.oid AND p.contype = 'f'
+                                 AND f.attnum = ANY (p.conkey))           AS foreignkey,
+                       pg_catalog.pg_get_expr(d.adbin, d.adrelid)         AS default
+                FROM pg_catalog.pg_attribute f
+                     JOIN pg_catalog.pg_class c ON c.oid = f.attrelid
+                     JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+                     LEFT JOIN pg_catalog.pg_attrdef d ON d.adrelid = c.oid AND d.adnum = f.attnum
+                WHERE c.relkind IN ('r', 'p')
+                  AND n.nspname || '.' || c.relname IN ('public.' || %(tablename)s, %(tablename)s)
+                  AND f.attnum > 0
+                  AND NOT f.attisdropped
+                ORDER BY f.attnum
+                """, tablename=tablename)
             rows = self.fetchall()
         finally:
             self.cur.row_factory = factory
