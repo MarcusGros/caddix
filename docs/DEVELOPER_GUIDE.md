@@ -169,7 +169,7 @@ uv run python -m unittest discover -s Tests
 
 ### Standard test results
 
-The standard suite currently contains 94 tests (plus 4 opt-in stress tests). The
+The standard suite currently contains 131 tests (plus 4 opt-in stress tests). The
 results below were recorded for version 1.1.1, which had 85 tests.
 
 On 2026-11-24, the standard pytest suite was run on Linux for every combination
@@ -222,6 +222,15 @@ on both Python versions; 18 of 19 checks passed. Source: GitHub issue #7.
 
 The automated test suite has not been run on Windows. See the Windows notes in
 the user guide for the `localhost` timeout and console encoding.
+
+### Writing tests
+
+- Assert the exact outcome, not just "no error" or "some error": compare return values, check `e.orig` against the specific `psycopg.errors` class, and verify persisted state in a new session.
+- Rollback-by-default hides side effects: a successful `DROP` or `UPDATE` inside a failing session is undone anyway, so "the table still exists" proves nothing. Prove injection safety via the "does not exist" error that names the whole payload.
+- Identify pooled connections by `pg_backend_pid()`, not by Python `id()`, which can be reused.
+- Do not rely on row order without `ORDER BY`; use `assertCountEqual` or dicts.
+- Run worker threads through `ThreadPoolExecutor` and call `future.result()` so failures surface; never catch broad exceptions.
+- Mutation check: break a line of library code on purpose and confirm at least one test fails.
 
 ### Stress tests
 

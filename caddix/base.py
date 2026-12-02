@@ -74,7 +74,9 @@ class DatabaseSession:
         """Close the cursor, roll back the open connection and release it.
 
         Psycopg errors during cursor close or rollback are suppressed. Repeated
-        calls do not release the connection again.
+        calls do nothing. Afterwards the session no longer references the
+        connection, because the pool may hand it to another session; further
+        use raises ``CaddixSessionError``.
         """
         if hasattr(self, 'cur') and self.cur is not None and not self.cur.closed:
             try:
@@ -90,6 +92,11 @@ class DatabaseSession:
             if hasattr(self, 'pool') and self.pool is not None:
                 self.pool.release(self.con, self.pool.expire)
                 self.pool = None
+            self.con = None
+
+    def _require_open(self):
+        if getattr(self, 'con', None) is None:
+            raise CaddixSessionError('The session is closed; open a new DatabaseSession.')
 
     @staticmethod
     def __kwargs__(kwargs):
@@ -101,11 +108,19 @@ class DatabaseSession:
         }
 
     def commit(self):
-        """Commit the connection's current transaction; psycopg errors propagate."""
+        """Commit the connection's current transaction; psycopg errors propagate.
+
+        :raises CaddixSessionError: If the session is closed.
+        """
+        self._require_open()
         self.con.commit()
 
     def rollback(self):
-        """Roll back the connection's current transaction; psycopg errors propagate."""
+        """Roll back the connection's current transaction; psycopg errors propagate.
+
+        :raises CaddixSessionError: If the session is closed.
+        """
+        self._require_open()
         self.con.rollback()
 
     def execute(self, query, *args, **kwargs):
@@ -116,8 +131,10 @@ class DatabaseSession:
             passed directly, otherwise the positional arguments form a tuple.
         :param kwargs: Named parameters, used only when no args are supplied.
         :raises CaddixError: If psycopg execution fails; ``orig`` is retained.
+        :raises CaddixSessionError: If the session is closed.
         :returns: None. ``last_query`` is updated before execution.
         """
+        self._require_open()
         self.last_query = str(query)
         if args:
             params = args[0] if len(args) == 1 and isinstance(args[0], (tuple, list, dict)) else args
@@ -132,19 +149,23 @@ class DatabaseSession:
         except psycopg.Error as e:
             raise CaddixError(e, self.last_query, params, verbose=self.cnf.get('verbose', False)) from None
 
-    def executemany(self, query, values):
+    def executemany(self, query, values, returning: bool = False):
         """Execute a query for each parameter set, without fetching or committing.
 
         :param query: SQL string or psycopg composable.
         :param values: Parameter sets passed unchanged to psycopg.
+        :param returning: Keep the result of every execution (for statements
+            with RETURNING); read them with ``fetchall_results()``.
         :raises CaddixError: If psycopg execution fails.
+        :raises CaddixSessionError: If the session is closed.
         :returns: None. ``last_query`` is updated before execution.
         """
+        self._require_open()
         self.last_query = str(query)
         verbose = self.cnf.get('verbose', False)
         self._log_query(values)
         try:
-            self.cur.executemany(query, values)
+            self.cur.executemany(query, values, returning=returning)
         except psycopg.Error as e:
             raise CaddixError(e, self.last_query, values, verbose=verbose) from None
 
@@ -170,6 +191,18 @@ class DatabaseSession:
         if not self.cur.description:
             return []
         return self.cur.fetchall()
+
+    def fetchall_results(self):
+        """Fetch the rows of all result sets, e.g. after ``executemany(..., returning=True)``.
+
+        Result sets without rows contribute nothing; returns [] if there is no result.
+        """
+        rows = []
+        while True:
+            if self.cur.description:
+                rows.extend(self.cur.fetchall())
+            if not self.cur.nextset():
+                return rows
 
     def fetchmany(self, size):
         """Fetch up to ``size`` remaining rows, or [] if there is no result."""
@@ -417,14 +450,15 @@ class DatabaseSession:
         Mapping keys are used verbatim as column names (no underscore stripping).
 
         Without ``returning``, COPY is used; missing keys become None and extra
-        keys are ignored. With ``returning``, psycopg ``executemany`` is used
-        and then ``fetchall`` is called; result availability depends on psycopg.
+        keys are ignored. With ``returning``, one INSERT per row is executed and
+        the returned rows of all of them are collected (same key handling).
         :returns: 0 for empty input, COPY rowcount without returning, otherwise
-            the fetched rows. No commit is performed.
+            the returned rows in input order. No commit is performed.
         :raises CaddixError: If COPY or execution raises a psycopg error.
         """
         if not values:
             return 0
+        self._require_open()
 
         clean_values = [dict(v) for v in values]
         first_row = clean_values[0]
@@ -461,8 +495,10 @@ class DatabaseSession:
 
         query += sql.SQL(" RETURNING ") + ret_sql
 
-        self.executemany(query, clean_values)
-        return self.fetchall()
+        # Same row shape as the COPY path: missing keys become NULL, extra keys are ignored
+        rows = [{col: row.get(col) for col in columns} for row in clean_values]
+        self.executemany(query, rows, returning=True)
+        return self.fetchall_results()
 
     def update_batch(self, tablename, values, update_columns, where_columns, returning=None, check_changes: bool = False):
         """Execute an update for each mapping in ``values`` (keys used verbatim).
@@ -472,9 +508,8 @@ class DatabaseSession:
         ``where_columns``. WHERE comparisons use SQL equality, including for
         None. ``check_changes`` adds IS DISTINCT FROM checks.
 
-        :returns: 0 for empty input, otherwise cursor rowcount or, with
-            ``returning``, the result of ``fetchall`` after ``executemany``.
-            Result availability depends on psycopg; no commit is performed.
+        :returns: 0 for empty input, otherwise the number of updated rows or,
+            with ``returning``, the returned rows of all updates. No commit is performed.
         :raises CaddixSessionError: If a specified column is absent from the first row.
         :raises CaddixError: If execution fails.
         """
@@ -504,10 +539,10 @@ class DatabaseSession:
             self.con, tablename, target_update_columns, target_where_columns, returning=returning, check_changes=check_changes
         )
 
-        self.executemany(query, clean_values)
-
         if returning:
-            return self.fetchall()
+            self.executemany(query, clean_values, returning=True)
+            return self.fetchall_results()
+        self.executemany(query, clean_values)
         return self.cur.rowcount
 
     def upsert_batch(self, tablename, values, conflict_columns=None, update_columns='*', returning=None, conflict_target=None, check_changes: bool = False):
@@ -519,9 +554,10 @@ class DatabaseSession:
         non-conflict columns; None, '' or [] selects DO NOTHING. With
         ``check_changes``, updates require a distinct value.
 
-        :returns: 0 for empty input, otherwise cursor rowcount or, with
-            ``returning``, ``fetchall`` after ``executemany``. Result
-            availability depends on psycopg; no commit is performed.
+        :returns: 0 for empty input, otherwise the number of inserted or updated
+            rows or, with ``returning``, the returned rows of all statements
+            (rows skipped by DO NOTHING or ``check_changes`` return nothing).
+            No commit is performed.
         :raises CaddixSessionError: If conflict columns are missing for nonempty input.
         :raises CaddixError: If execution fails.
         """
@@ -547,10 +583,10 @@ class DatabaseSession:
             self.con, tablename, columns, target_conflict_columns, update_columns=update_columns, returning=returning, check_changes=check_changes
         )
 
-        self.executemany(query, clean_values)
-
         if returning:
-            return self.fetchall()
+            self.executemany(query, clean_values, returning=True)
+            return self.fetchall_results()
+        self.executemany(query, clean_values)
         return self.cur.rowcount
 
     # ===== function & procedure execution =====
@@ -638,6 +674,7 @@ class DatabaseSession:
         runs under a savepoint, so a missing table does not discard earlier
         uncommitted changes. Other execution errors propagate as ``CaddixError``.
         """
+        self._require_open()
         in_txn = self.con.info.transaction_status == TransactionStatus.INTRANS
         if in_txn:
             self._savepoint_command("SAVEPOINT caddix_exists")

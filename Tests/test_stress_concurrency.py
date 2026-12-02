@@ -1,25 +1,24 @@
-import time
 import threading
+import time
 import unittest
-import caddix
+from concurrent.futures import ThreadPoolExecutor
+
 from testhelpers import fresh_setup
 from caddix.base import DatabaseSession
 
 
 class TestStressAndConcurrency(unittest.TestCase):
+    """Concurrent sessions on one profile.
+
+    Worker threads run through ThreadPoolExecutor and their results are read with
+    ``future.result()``, which re-raises any exception or failed assertion from
+    the worker in the test thread.
+    """
 
     @classmethod
     def setUpClass(cls):
-        fresh_setup(
-            name='stress_pool',
-            databasename='caddix',
-            hostname='localhost',
-            username='caddix',
-            password='caddix',
-            verbose=True,
-            max_connections=15,
-            ttl=30
-        )
+        fresh_setup(name='stress_pool', databasename='caddix', hostname='localhost', username='caddix',
+                    password='caddix', verbose=True, max_connections=15, ttl=30)
 
     def setUp(self):
         with DatabaseSession('stress_pool') as db:
@@ -29,129 +28,102 @@ class TestStressAndConcurrency(unittest.TestCase):
                     id serial primary key,
                     worker_id int,
                     seq int,
-                    payload text,
-                    created_at timestamp default current_timestamp
+                    payload text
                 )
             """)
             db.commit()
 
-    def test_high_concurrency_multi_threaded_crud(self):
-        worker_count = 20
-        ops_per_worker = 10
-        errors = []
+    @staticmethod
+    def run_parallel(func, args_list, workers):
+        with ThreadPoolExecutor(max_workers=workers) as executor:
+            futures = [executor.submit(func, *args) for args in args_list]
+            return [future.result() for future in futures]
+
+    def test_concurrent_commits_and_rollbacks(self):
+        worker_count, ops = 20, 10
 
         def worker(w_id):
-            try:
-                for seq in range(ops_per_worker):
-                    # Half of workers commit, half rollback
-                    should_commit = (seq % 2 == 0)
-                    with DatabaseSession('stress_pool') as db:
-                        db.insert(
-                            'test_stress_table',
-                            worker_id=w_id,
-                            seq=seq,
-                            payload=f"Payload_W{w_id}_S{seq}"
-                        )
-                        if should_commit:
-                            db.commit()
+            for seq in range(ops):
+                with DatabaseSession('stress_pool') as db:
+                    db.insert('test_stress_table', worker_id=w_id, seq=seq, payload=f'W{w_id}S{seq}')
+                    if seq % 2 == 0:
+                        db.commit()
+                with DatabaseSession('stress_pool') as db:
+                    # A worker only ever sees its own committed rows
+                    seen = db.select_list('test_stress_table', 'seq', worker_id=w_id)
+                    self.assertCountEqual(seen, [s for s in range(seq + 1) if s % 2 == 0])
 
-                    # Query random records
-                    with DatabaseSession('stress_pool') as db:
-                        _ = db.select_all('test_stress_table', worker_id=w_id)
-            except Exception as e:
-                errors.append(f"Worker {w_id} failed: {e}")
+        self.run_parallel(worker, [(i,) for i in range(worker_count)], workers=worker_count)
 
-        threads = [threading.Thread(target=worker, args=(i,)) for i in range(worker_count)]
-        for t in threads:
-            t.start()
-        for t in threads:
-            t.join()
-
-        self.assertEqual(len(errors), 0, f"Stress test errors occurred: {errors}")
-
-        # Verify persisted rows match the committed operations
         with DatabaseSession('stress_pool') as db:
-            total_committed = db.execute_fetchscalar("SELECT COUNT(*) FROM test_stress_table")
-            expected = worker_count * (ops_per_worker // 2)
-            self.assertEqual(total_committed, expected)
+            rows = db.execute_fetchall("SELECT worker_id, seq FROM test_stress_table")
+        expected = {(w, s) for w in range(worker_count) for s in range(0, ops, 2)}
+        self.assertEqual({(r['worker_id'], r['seq']) for r in rows}, expected)
+        self.assertEqual(len(rows), len(expected))
 
-    def test_rapid_session_recycling_loop(self):
-        # Rapidly create and close 200 sessions to verify pool recycling and memory stability
+    def test_rapid_session_recycling_reuses_few_connections(self):
+        pids = set()
         for i in range(200):
             with DatabaseSession('stress_pool') as db:
-                val = db.execute_fetchscalar("SELECT %s", (i,))
-                self.assertEqual(val, i)
+                self.assertEqual(db.execute_fetchscalar("SELECT %s::int", (i,)), i)
+                pids.add(db.execute_fetchscalar("SELECT pg_backend_pid()"))
+        # Sequential sessions only rotate through the idle connections already in the pool
+        self.assertLessEqual(len(pids), 15)
 
-    def test_large_batch_insert_streaming_stress(self):
-        # 5,000 records inserted in a single COPY stream
+    def test_large_batch_insert_streaming(self):
         record_count = 5000
-        batch_data = [
-            {
-                'worker_id': i % 10,
-                'seq': i,
-                'payload': f"Bulk_Stream_Data_Item_{i}_" + ("X" * 50)
-            }
-            for i in range(record_count)
-        ]
+        batch = [{'worker_id': i % 10, 'seq': i, 'payload': f'Bulk_{i}_' + 'X' * 50} for i in range(record_count)]
 
-        start_time = time.time()
+        start = time.monotonic()
         with DatabaseSession('stress_pool') as db:
-            db.insert_batch('test_stress_table', batch_data)
+            self.assertEqual(db.insert_batch('test_stress_table', batch), record_count)
             db.commit()
-        duration = time.time() - start_time
+        duration = time.monotonic() - start
 
         with DatabaseSession('stress_pool') as db:
-            count = db.execute_fetchscalar("SELECT COUNT(*) FROM test_stress_table WHERE payload LIKE 'Bulk_Stream_Data_Item_%'")
-            self.assertEqual(count, record_count)
-
-        # Batch insert of 5,000 rows with COPY should complete very quickly (typically < 0.5s)
+            stats = db.execute_fetchone("SELECT count(*) AS n, count(DISTINCT seq) AS seqs, "
+                                        "min(seq) AS lo, max(seq) AS hi FROM test_stress_table")
+            sample = db.select_one('test_stress_table', seq=4321)
+        self.assertEqual(stats, {'n': record_count, 'seqs': record_count, 'lo': 0, 'hi': record_count - 1})
+        self.assertEqual((sample['worker_id'], sample['payload']), (1, 'Bulk_4321_' + 'X' * 50))
+        # Generous bound: COPY of 5,000 rows normally takes well under a second
         self.assertLess(duration, 5.0, f"COPY batch insert took too long: {duration:.2f}s")
 
-    def test_concurrent_reads_and_writes_isolation(self):
-        stop_event = threading.Event()
-        read_errors = []
-        write_errors = []
+    def test_readers_never_see_uncommitted_or_rolled_back_rows(self):
+        stop = threading.Event()
 
         def reader():
-            while not stop_event.is_set():
-                try:
-                    with DatabaseSession('stress_pool') as db:
-                        rows = db.select_all('test_stress_table')
-                        # Sanity check: every row must have worker_id
-                        for r in rows:
-                            if 'worker_id' not in r:
-                                read_errors.append("Missing worker_id in read row")
-                    time.sleep(0.005)
-                except Exception as e:
-                    read_errors.append(str(e))
+            reads = 0
+            while not stop.is_set():
+                with DatabaseSession('stress_pool') as db:
+                    payloads = db.select_list('test_stress_table', 'payload')
+                for payload in payloads:
+                    self.assertTrue(payload.startswith('committed'), f'reader saw {payload!r}')
+                reads += 1
+            return reads
 
-        def writer():
+        def writer(w_id):
             for i in range(20):
-                try:
-                    with DatabaseSession('stress_pool') as db:
-                        db.insert('test_stress_table', worker_id=999, seq=i, payload=f"IsolatedWrite_{i}")
-                        db.commit()
-                    time.sleep(0.005)
-                except Exception as e:
-                    write_errors.append(str(e))
+                with DatabaseSession('stress_pool') as db:
+                    db.insert('test_stress_table', worker_id=w_id, seq=i, payload='rolled-back')
+                    db.insert('test_stress_table', worker_id=w_id, seq=i, payload='never-committed')
+                    db.rollback()
+                    db.insert('test_stress_table', worker_id=w_id, seq=i, payload='committed')
+                    db.commit()
+                    db.insert('test_stress_table', worker_id=w_id, seq=i, payload='left-open')
+                    # leaving the block rolls the last insert back
 
-        readers = [threading.Thread(target=reader) for _ in range(4)]
-        writers = [threading.Thread(target=writer) for _ in range(3)]
+        with ThreadPoolExecutor(max_workers=7) as executor:
+            readers = [executor.submit(reader) for _ in range(4)]
+            writers = [executor.submit(writer, w) for w in range(3)]
+            for future in writers:
+                future.result()
+            stop.set()
+            read_counts = [future.result() for future in readers]
 
-        for r in readers:
-            r.start()
-        for w in writers:
-            w.start()
-
-        for w in writers:
-            w.join()
-
-        stop_event.set()
-        for r in readers:
-            r.join()
-
-        self.assertEqual(len(read_errors), 0, f"Read errors: {read_errors}")
-        self.assertEqual(len(write_errors), 0, f"Write errors: {write_errors}")
+        self.assertTrue(all(count > 0 for count in read_counts))
+        with DatabaseSession('stress_pool') as db:
+            self.assertEqual(db.select_list('test_stress_table', 'payload'), ['committed'] * 60)
 
 
 if __name__ == '__main__':

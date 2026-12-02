@@ -207,6 +207,22 @@ class TestFunctionsAndProcedures(unittest.TestCase):
             with self.assertRaises(caddix.CaddixError):
                 db.call_proc('non_existent_proc_xyz', 1, 2)
 
+    def test_null_and_empty_results(self):
+        with caddix.DatabaseSession() as db:
+            self.assertIsNone(db.func_scalar('test_calc_add', None, 1))       # SQL NULL
+            self.assertEqual(db.func_all('test_get_users', min_id=10), [])
+            self.assertIsNone(db.func_one('test_get_users', min_id=10))
+            self.assertEqual(db.func_list('test_get_users', min_id=10), [])
+            self.assertEqual(db.func_dict('test_get_users', min_id=10), {})
+            self.assertEqual(db.func_many('test_get_users', 5, min_id=3), [{'id': 3, 'name': 'Charlie'}])
+
+    def test_procedure_changes_are_not_committed(self):
+        with caddix.DatabaseSession() as db:
+            db.call_proc('test_proc_insert', 'not-committed')
+            self.assertTrue(db.exists('test_fn_proc_table', val='not-committed'))
+        with caddix.DatabaseSession() as db:
+            self.assertFalse(db.exists('test_fn_proc_table', val='not-committed'))
+
 
 if __name__ == '__main__':
     unittest.main()

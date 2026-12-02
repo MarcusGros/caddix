@@ -18,9 +18,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `where={...}` for `select_*`, `exists`, `update`, `delete` and `values={...}` for `insert`, used verbatim, e.g. for columns like `_intern`. ([#6])
 - `Setup(pre_ping=True)`: checks pooled connections with `SELECT 1` and replaces ones closed by the server. Off by default. ([#7])
 - `Setup(options=...)`: server settings per profile, e.g. `'-c statement_timeout=5000'`. ([#4])
+- `executemany(..., returning=True)` and `fetchall_results()` to collect `RETURNING` rows of every execution.
 - SQL statements are logged at DEBUG level on the `caddix` logger; parameters only with `verbose=True`.
 
 ### Fixed
+- `insert_batch()`, `update_batch()` and `upsert_batch()` with `returning` now return the rows; they always returned `[]` before.
+- `insert_batch(..., returning=...)` fills missing keys with NULL like the COPY path instead of failing.
+- A closed session can no longer commit or roll back a connection the pool has given to another session; calls after `close()` raise `CaddixSessionError`.
 - `exists()` on a missing table no longer discards uncommitted changes of the current transaction.
 
 ### Changed

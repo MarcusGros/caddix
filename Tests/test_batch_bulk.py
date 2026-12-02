@@ -1,4 +1,7 @@
 import unittest
+
+import psycopg
+
 import caddix
 from testhelpers import fresh_setup
 from caddix.base import DatabaseSession
@@ -141,28 +144,28 @@ class TestBatchAndBulk(unittest.TestCase):
             self.assertEqual(count, 1)
 
     def test_upsert_batch_check_changes(self):
-        initial = [
-            {'id': 1, 'code': 'U1', 'label': 'Orig1', 'score': 100, 'description': 'd1'},
-        ]
         with DatabaseSession() as db:
-            db.insert_batch('test_batch_table', initial)
+            db.insert_batch('test_batch_table', [
+                {'id': 1, 'code': 'U1', 'label': 'Orig1', 'score': 100, 'description': 'd1'},
+                {'id': 2, 'code': 'U2', 'label': 'Orig2', 'score': 200, 'description': 'd2'},
+            ])
             db.commit()
 
-        upsert_data = [
-            {'id': 1, 'code': 'U1', 'label': 'Orig1', 'score': 100, 'description': 'd1'},
-        ]
         with DatabaseSession() as db:
-            # When check_changes=True and row is identical, DO UPDATE WHERE is false
-            ret = db.upsert_batch(
-                'test_batch_table',
-                upsert_data,
-                conflict_target=['id'],
-                update_columns=['code', 'label', 'score'],
-                returning=['id', 'code'],
-                check_changes=True
-            )
-            # Returning clause for unchanged row affected by DO UPDATE WHERE false in PG
-            self.assertEqual(len(ret), 0)
+            # 1 unchanged, 2 changed, 3 new: only 2 and 3 are written and returned
+            ret = db.upsert_batch('test_batch_table', [
+                {'id': 1, 'code': 'U1', 'label': 'Orig1', 'score': 100},
+                {'id': 2, 'code': 'U2', 'label': 'Changed', 'score': 200},
+                {'id': 3, 'code': 'U3', 'label': 'New', 'score': 300},
+            ], conflict_columns=['id'], update_columns=['code', 'label', 'score'], returning=['id', 'label'],
+                check_changes=True)
+            self.assertEqual(ret, [{'id': 2, 'label': 'Changed'}, {'id': 3, 'label': 'New'}])
+            # NULL -> NULL counts as unchanged, NULL -> value as changed
+            db.execute("UPDATE test_batch_table SET description = NULL WHERE id IN (1, 2)")
+            count = db.upsert_batch('test_batch_table', [{'id': 1, 'description': None},
+                                                         {'id': 2, 'description': 'filled'}],
+                                    conflict_columns='id', check_changes=True)
+            self.assertEqual(count, 1)
 
     def test_executemany_error_reporting(self):
         with DatabaseSession() as db:
@@ -242,11 +245,100 @@ class TestBatchAndBulk(unittest.TestCase):
 
     def test_insert_batch_error_reporting(self):
         with DatabaseSession() as db:
-            bad_records = [{'id': 'not_an_int', 'code': 'ERR'}]
             with self.assertRaises(caddix.CaddixError) as ctx:
-                db.insert_batch('test_batch_table', bad_records)
-            self.assertTrue(isinstance(ctx.exception, caddix.CaddixError))
+                db.insert_batch('test_batch_table', [{'id': 'not_an_int', 'code': 'ERR'}])
+            self.assertIsInstance(ctx.exception.orig, psycopg.errors.InvalidTextRepresentation)
+            self.assertIn('COPY', db.last_query)
+            # The transaction is aborted until rolled back, then the session works again
+            with self.assertRaises(caddix.CaddixError) as ctx:
+                db.select_all('test_batch_table')
+            self.assertIsInstance(ctx.exception.orig, psycopg.errors.InFailedSqlTransaction)
+            db.rollback()
+            self.assertEqual(db.insert_batch('test_batch_table', [{'id': 1, 'code': 'OK'}]), 1)
 
+    def test_insert_batch_returning_returns_all_rows_in_order(self):
+        records = [{'id': i, 'code': f'R{i}'} for i in (5, 3, 9)]
+        with DatabaseSession() as db:
+            self.assertEqual(db.insert_batch('test_batch_table', records, returning='id'),
+                             [{'id': 5}, {'id': 3}, {'id': 9}])
+            self.assertEqual(db.insert_batch('test_batch_table', [{'id': 10, 'code': 'x'}], returning='*'),
+                             [{'id': 10, 'code': 'x', 'label': None, 'score': None, 'description': None}])
+            db.commit()
+        with DatabaseSession() as db:
+            self.assertCountEqual(db.select_list('test_batch_table', 'id'), [5, 3, 9, 10])
+
+    def test_insert_batch_missing_and_extra_keys(self):
+        # Columns come from the first row; missing keys become NULL, extra keys are ignored.
+        rows = [{'id': 1, 'code': 'a', 'label': 'first'}, {'id': 2, 'code': 'b', 'unknown': 'ignored'}]
+        with DatabaseSession() as db:
+            self.assertEqual(db.insert_batch('test_batch_table', rows), 2)
+            ret = db.insert_batch('test_batch_table', [{'id': 3, 'code': 'c', 'label': 'x'}, {'id': 4, 'code': 'd'}],
+                                  returning=['id', 'label'])
+            self.assertEqual(ret, [{'id': 3, 'label': 'x'}, {'id': 4, 'label': None}])
+            self.assertEqual(db.select_dict('test_batch_table', 'id', 'label'),
+                             {1: 'first', 2: None, 3: 'x', 4: None})
+
+    def test_insert_batch_does_not_modify_input(self):
+        rows = [{'id': 1, 'code': 'a'}, {'id': 2}]
+        snapshot = [dict(r) for r in rows]
+        with DatabaseSession() as db:
+            db.insert_batch('test_batch_table', rows, returning='id')
+        self.assertEqual(rows, snapshot)
+
+    def test_update_batch_returning_and_rowcount(self):
+        with DatabaseSession() as db:
+            db.insert_batch('test_batch_table', [{'id': i, 'code': f'C{i}', 'score': i} for i in range(1, 5)])
+            # id 99 does not exist and contributes nothing
+            updates = [{'id': 2, 'score': 20}, {'id': 99, 'score': 990}, {'id': 4, 'score': 40}]
+            self.assertEqual(db.update_batch('test_batch_table', updates, ['score'], ['id'],
+                                             returning=['id', 'score']),
+                             [{'id': 2, 'score': 20}, {'id': 4, 'score': 40}])
+            self.assertEqual(db.update_batch('test_batch_table', updates, 'score', 'id'), 2)
+
+    def test_update_batch_star_and_string_columns(self):
+        with DatabaseSession() as db:
+            db.insert_batch('test_batch_table', [{'id': 1, 'code': 'A', 'label': 'a', 'score': 1}])
+            # '*' = all keys of the first row except the WHERE columns
+            db.update_batch('test_batch_table', [{'id': 1, 'code': 'B', 'label': 'b'}], '*', 'id')
+            self.assertEqual(db.select_one('test_batch_table', columns='code, label, score', id=1),
+                             {'code': 'B', 'label': 'b', 'score': 1})
+            # Comma-separated strings, multi-column WHERE
+            db.update_batch('test_batch_table', [{'id': 1, 'code': 'B', 'score': 7}], 'score', 'id, code')
+            self.assertEqual(db.select_scalar('test_batch_table', 'score', id=1), 7)
+
+    def test_update_batch_rejects_columns_missing_from_first_row(self):
+        with DatabaseSession() as db:
+            with self.assertRaises(caddix.CaddixSessionError):
+                db.update_batch('test_batch_table', [{'id': 1, 'code': 'x'}], ['score'], ['id'])
+            with self.assertRaises(caddix.CaddixSessionError):
+                db.update_batch('test_batch_table', [{'code': 'x'}], ['code'], ['id'])
+
+    def test_upsert_batch_returning_and_rowcount(self):
+        with DatabaseSession() as db:
+            db.insert_batch('test_batch_table', [{'id': 1, 'code': 'old'}])
+            ret = db.upsert_batch('test_batch_table', [{'id': 1, 'code': 'upd'}, {'id': 2, 'code': 'new'}],
+                                  conflict_columns='id', returning='id, code')
+            self.assertEqual(ret, [{'id': 1, 'code': 'upd'}, {'id': 2, 'code': 'new'}])
+            # DO NOTHING: conflicting rows are neither counted nor returned
+            self.assertEqual(db.upsert_batch('test_batch_table', [{'id': 1, 'code': 'x'}, {'id': 3, 'code': 'y'}],
+                                             conflict_columns=['id'], update_columns=None), 1)
+            self.assertEqual(db.upsert_batch('test_batch_table', [{'id': 1, 'code': 'x'}], conflict_columns=['id'],
+                                             update_columns=[], returning='id'), [])
+            self.assertEqual(db.select_dict('test_batch_table', 'id', 'code'), {1: 'upd', 2: 'new', 3: 'y'})
+
+    def test_upsert_batch_requires_conflict_columns(self):
+        with DatabaseSession() as db:
+            with self.assertRaises(caddix.CaddixSessionError):
+                db.upsert_batch('test_batch_table', [{'id': 1}])
+            # An empty input is a no-op even without conflict columns
+            self.assertEqual(db.upsert_batch('test_batch_table', []), 0)
+
+    def test_batches_do_not_commit(self):
+        with DatabaseSession() as db:
+            db.insert_batch('test_batch_table', [{'id': 1, 'code': 'a'}])
+            db.upsert_batch('test_batch_table', [{'id': 2, 'code': 'b'}], conflict_columns='id')
+        with DatabaseSession() as db:
+            self.assertEqual(db.select_all('test_batch_table'), [])
 
 if __name__ == '__main__':
     unittest.main()

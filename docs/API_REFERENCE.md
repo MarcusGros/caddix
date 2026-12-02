@@ -114,11 +114,14 @@ with caddix.DatabaseSession(configname='default', cursor_factory=None) as db:
 
 ### Transactions
 
-#### `commit()`
-Commits all changes in the current transaction to the database.
+#### `commit()` / `rollback()`
+Commits or rolls back the current transaction. The session stays usable; the next statement starts a new transaction.
 ```python
 db.commit()
 ```
+
+#### `close()`
+Rolls back anything uncommitted and returns the connection to the pool; called automatically when leaving a `with` block. Calling it again does nothing. Afterwards the session no longer holds the connection (the pool may give it to another session), so `commit()`, `rollback()`, `execute()` and the helpers raise `CaddixSessionError`.
 
 ---
 
@@ -137,16 +140,21 @@ db.execute("SELECT * FROM users WHERE active = %(active)s", active=True)
 db.execute("SELECT * FROM users WHERE id = %s", 42)
 ```
 
-#### `executemany(query: str, values: list[dict])`
+#### `executemany(query: str, values: list[dict], returning: bool = False)`
 Executes a parameterized SQL statement across multiple parameter dictionaries.
 - `query` *(str)*: SQL query string.
 - `values` *(list[dict])*: List of parameter dictionaries.
+- `returning` *(bool)*: Keep the result of every execution (for statements with `RETURNING`). Read them with `fetchall_results()`.
 
 ```python
 db.executemany(
     "INSERT INTO tags (name) VALUES (%(name)s)",
     [{'name': 'python'}, {'name': 'postgresql'}]
 )
+
+db.executemany("INSERT INTO tags (name) VALUES (%(name)s) RETURNING id",
+               [{'name': 'a'}, {'name': 'b'}], returning=True)
+ids = db.fetchall_results()   # [{'id': 1}, {'id': 2}]
 ```
 
 ---
@@ -160,6 +168,7 @@ Retrieve results after executing a query with `execute()`:
 | `fetchone()` | `dict` / Row Type / `None` | Returns the next row from the cursor or `None`. |
 | `fetchall()` | `list` | Returns all remaining rows as a list. |
 | `fetchmany(size: int)` | `list` | Returns up to `size` rows as a list. |
+| `fetchall_results()` | `list` | Returns the rows of all result sets, e.g. after `executemany(..., returning=True)`. |
 | `fetchscalar()` | `Any` | Returns the scalar value from the first column of the first row. |
 | `fetchlist()` | `list[Any]` | Returns a flat list containing the first column from all rows. |
 | `fetchdict()` | `dict[Any, Any]` | Returns a dictionary mapping column 1 (key) to column 2 (value). |
@@ -285,7 +294,7 @@ High-performance bulk operations for large datasets. Row dicts are used verbatim
 #### `insert_batch(tablename: str, values: list[dict], returning: str = None) -> int | list`
 Inserts multiple rows in a batch.
 - **Without `returning`**: Uses PostgreSQL's high-speed `COPY FROM STDIN` streaming protocol. Returns the count of inserted rows (`rowcount`).
-- **With `returning`**: Uses parameterized `executemany` with `INSERT ... RETURNING` and returns the list of result rows.
+- **With `returning`**: Executes one `INSERT ... RETURNING` per row and returns all returned rows in input order. Missing keys become `NULL` and extra keys are ignored, as with COPY.
 
 ```python
 rows = [

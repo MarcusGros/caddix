@@ -66,7 +66,9 @@ class TestProvocationAndEdgeCases(unittest.TestCase):
             self.assertEqual(found['select'], 'SELECT_VALUE')
 
             found_space = db.select_one('test_prov_table', **{'col with space': 'space val'})
-            self.assertIsNotNone(found_space)
+            self.assertEqual(found_space['col-with-dash'], 'dash val')
+            self.assertEqual(db.select_scalar('test_prov_table', 'where', where={'select': 'SELECT_VALUE'}),
+                             'WHERE_VALUE')
 
     def test_extreme_and_large_payloads(self):
         large_string = "A" * 500_000  # 500 KB string
@@ -97,14 +99,16 @@ class TestProvocationAndEdgeCases(unittest.TestCase):
 
     def test_empty_lists_and_dicts_in_batch_operations(self):
         with DatabaseSession('prov_test') as db:
-            # insert_batch with empty list
-            db.insert_batch('test_prov_table', [])
-            
-            # update_batch with empty list
-            db.update_batch('test_prov_table', [], update_columns=['select'], where_columns=['id'])
-
-            # upsert_batch with empty list
-            db.upsert_batch('test_prov_table', [], conflict_target='id')
+            # Empty input runs no statement and returns 0, also with returning
+            self.assertEqual(db.insert_batch('test_prov_table', []), 0)
+            self.assertEqual(db.insert_batch('test_prov_table', [], returning='id'), 0)
+            self.assertEqual(db.update_batch('test_prov_table', [], update_columns=['select'], where_columns=['id']), 0)
+            self.assertEqual(db.upsert_batch('test_prov_table', [], conflict_target='id'), 0)
+            self.assertIsNone(db.last_query)
+            # update() with empty values runs nothing either
+            self.assertEqual(db.update('test_prov_table', values={}, id=1), 0)
+            self.assertEqual(db.update('test_prov_table', values={}, id=1, returning='id'), [])
+            self.assertIsNone(db.last_query)
 
     def test_provocation_invalid_function_and_procedure_calls(self):
         with DatabaseSession('prov_test') as db:

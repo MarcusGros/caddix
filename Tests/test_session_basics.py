@@ -1,4 +1,9 @@
+import threading
 import unittest
+
+import psycopg
+from psycopg.rows import tuple_row
+
 import caddix
 from testhelpers import fresh_setup
 from caddix.base import DatabaseSession, CaddixError, CaddixSessionError
@@ -156,9 +161,18 @@ class TestSessionBasics(unittest.TestCase):
             self.assertEqual(desc_dict['score']['type'], 'integer')
             self.assertEqual(desc_dict['title']['type'], 'text')
 
+            self.assertTrue(desc_dict['id']['primarykey'])
+            self.assertTrue(desc_dict['id']['notnull'])
+            self.assertIn('nextval', desc_dict['id']['default'])
+            self.assertEqual(desc_dict['is_active']['default'], 'true')
+            self.assertFalse(desc_dict['title']['notnull'])
+            self.assertIsNone(desc_dict['title']['length'])
+            self.assertEqual(desc_dict['score']['length'], 4)
+
             desc_rows = db.tabledesc('test_session_table', asdict=False)
-            col_names = [r['name'] for r in desc_rows]
-            self.assertIn('title', col_names)
+            self.assertEqual([r['name'] for r in desc_rows], ['id', 'title', 'is_active', 'score', 'notes'])
+            self.assertEqual(db.tabledesc('no_such_table'), [])
+            self.assertEqual(db.tabledesc('no_such_table', asdict=True), {})
 
     def test_exists_missing_table_keeps_uncommitted_changes(self):
         with DatabaseSession() as db:
@@ -193,10 +207,9 @@ class TestSessionBasics(unittest.TestCase):
         import caddix
         self.assertTrue(hasattr(caddix, 'CaddixError'))
         self.assertTrue(hasattr(caddix, 'CaddixSessionError'))
-        self.assertFalse(hasattr(caddix, 'TuskerError'))
-        self.assertFalse(hasattr(caddix, 'TuskerSessionError'))
         self.assertIs(caddix.CaddixError, caddix.base.CaddixError)
         self.assertIs(caddix.CaddixSessionError, caddix.base.CaddixSessionError)
+        self.assertIs(caddix.CaddixError, caddix.errors.CaddixError)
         self.assertTrue(issubclass(caddix.CaddixError, Exception))
         self.assertTrue(issubclass(caddix.CaddixSessionError, Exception))
 
@@ -218,6 +231,141 @@ class TestSessionBasics(unittest.TestCase):
         err_non_verbose = caddix.CaddixError(orig_err, "SELECT * FROM test", {'p': 1}, verbose=False)
         self.assertNotIn("SELECT * FROM test", str(err_non_verbose))
         self.assertIn("ValueError: Something failed", str(err_non_verbose))
+
+    # ----- session lifecycle -----
+
+    def test_closed_session_cannot_touch_a_reused_connection(self):
+        fresh_setup(name='single_con', databasename='caddix', hostname='localhost', username='caddix',
+                    password='caddix', max_connections=1)
+        stale = DatabaseSession('single_con')
+        stale.close()
+        other = DatabaseSession('single_con')
+        try:
+            other.insert('test_session_table', title='other-uncommitted')
+            # A stale session must not commit or roll back the next owner's transaction
+            for call in (stale.commit, stale.rollback, lambda: stale.execute("SELECT 1"),
+                         lambda: stale.select_all('test_session_table'),
+                         lambda: stale.exists('test_session_table'),
+                         lambda: stale.insert_batch('test_session_table', [{'title': 'x'}])):
+                with self.assertRaises(caddix.CaddixSessionError):
+                    call()
+        finally:
+            other.close()
+        with DatabaseSession('single_con') as db:
+            self.assertFalse(db.exists('test_session_table', title='other-uncommitted'))
+
+    def test_close_is_idempotent_and_returns_connection_once(self):
+        fresh_setup(name='close_twice', databasename='caddix', hostname='localhost', username='caddix',
+                    password='caddix', max_connections=5)
+        db = DatabaseSession('close_twice')
+        db.close()
+        db.close()
+        self.assertEqual(caddix.PGPool.queues['close_twice'].qsize(), 1)
+
+    def test_exception_in_with_block_rolls_back_and_connection_is_reusable(self):
+        fresh_setup(name='exc_reuse', databasename='caddix', hostname='localhost', username='caddix',
+                    password='caddix', max_connections=1)
+        with self.assertRaises(RuntimeError):
+            with DatabaseSession('exc_reuse') as db:
+                db.insert('test_session_table', title='lost')
+                pid = db.execute_fetchscalar("SELECT pg_backend_pid()")
+                raise RuntimeError('application error')
+        with DatabaseSession('exc_reuse') as db:
+            self.assertEqual(db.execute_fetchscalar("SELECT pg_backend_pid()"), pid)
+            self.assertFalse(db.exists('test_session_table', title='lost'))
+
+    def test_failed_statement_aborts_transaction_until_rollback(self):
+        with DatabaseSession() as db:
+            db.insert('test_session_table', title='before-error')
+            with self.assertRaises(CaddixError):
+                db.execute("SELECT * FROM no_such_table_abc")
+            with self.assertRaises(CaddixError) as ctx:
+                db.execute("SELECT 1")
+            self.assertIsInstance(ctx.exception.orig, psycopg.errors.InFailedSqlTransaction)
+            db.rollback()
+            self.assertFalse(db.exists('test_session_table', title='before-error'))
+            self.assertEqual(db.execute_fetchscalar("SELECT 1"), 1)
+
+    def test_session_continues_with_new_transaction_after_commit(self):
+        with DatabaseSession() as db:
+            db.insert('test_session_table', title='first')
+            db.commit()
+            db.insert('test_session_table', title='second')
+            # leaving without commit discards only the second transaction
+        with DatabaseSession() as db:
+            self.assertTrue(db.exists('test_session_table', title='first'))
+            self.assertFalse(db.exists('test_session_table', title='second'))
+
+    def test_sequential_use_from_different_threads(self):
+        results = []
+        with DatabaseSession() as db:
+            db.insert('test_session_table', title='thread-visible')
+            for _ in range(4):
+                worker = threading.Thread(
+                    target=lambda: results.append(db.exists('test_session_table', title='thread-visible')))
+                worker.start()
+                worker.join()
+        self.assertEqual(results, [True] * 4)
+
+    # ----- execute and fetch -----
+
+    def test_execute_parameter_styles_and_last_query(self):
+        with DatabaseSession() as db:
+            self.assertEqual(db.execute_fetchscalar("SELECT %s + %s", 1, 2), 3)
+            self.assertEqual(db.execute_fetchscalar("SELECT %s::int * 2", (21,)), 42)
+            self.assertEqual(db.execute_fetchscalar("SELECT %s::int - %s::int", [10, 4]), 6)
+            self.assertEqual(db.execute_fetchscalar("SELECT %(a)s::text", {'a': 'dict'}), 'dict')
+            self.assertEqual(db.execute_fetchscalar("SELECT %(a)s::text", a='kw'), 'kw')
+            # A single list is a parameter sequence; wrap it to pass an array
+            self.assertEqual(db.execute_fetchscalar("SELECT %s::int[]", ([1, 2],)), [1, 2])
+            # Keyword parameters lose one leading underscore
+            self.assertEqual(db.execute_fetchscalar("SELECT %(from)s::text", _from='x'), 'x')
+            self.assertEqual(db.last_query, "SELECT %(from)s::text")
+
+    def test_fetch_methods_without_result_set(self):
+        with DatabaseSession() as db:
+            db.execute("UPDATE test_session_table SET score = score WHERE false")
+            self.assertIsNone(db.fetchone())
+            self.assertEqual(db.fetchall(), [])
+            self.assertEqual(db.fetchmany(5), [])
+            self.assertIsNone(db.fetchscalar())
+            self.assertEqual(db.fetchlist(), [])
+            self.assertEqual(db.fetchdict(), {})
+            self.assertEqual(db.fetchall_results(), [])
+            # And on an empty result set
+            self.assertIsNone(db.execute_fetchscalar("SELECT 1 WHERE false"))
+            self.assertEqual(db.execute_fetchdict("SELECT 1, 2 WHERE false"), {})
+
+    def test_temporary_row_factories_are_restored_after_errors(self):
+        with DatabaseSession(cursor_factory=tuple_row) as db:
+            db.execute("SELECT 1, 2, 3")
+            with self.assertRaises(ValueError):
+                db.fetchdict()          # three columns cannot form key/value pairs
+            self.assertIs(db.cur.row_factory, tuple_row)
+            # tabledesc switches to dict rows; an error inside must restore the factory
+            with self.assertRaises(CaddixError):
+                db.execute("SELECT * FROM no_such_table_rf")
+            with self.assertRaises(CaddixError):
+                db.tabledesc('test_session_table')      # fails: transaction is aborted
+            db.rollback()
+            self.assertIs(db.cur.row_factory, tuple_row)
+            self.assertEqual(db.execute_fetchone("SELECT 1, 2"), (1, 2))
+
+    def test_verbose_error_contains_statement_and_parameters(self):
+        with DatabaseSession() as db:      # 'default' profile uses verbose=True
+            with self.assertRaises(CaddixError) as ctx:
+                db.execute("SELECT * FROM missing_tbl_v WHERE x = %(token)s", token='visible-token')
+        message = str(ctx.exception)
+        self.assertIn("SELECT * FROM missing_tbl_v", message)
+        self.assertIn("visible-token", message)
+        self.assertIn("UndefinedTable", message)
+
+    def test_application_name_is_reported_to_server(self):
+        fresh_setup(name='app_named', databasename='caddix', hostname='localhost', username='caddix',
+                    password='caddix', application_name='caddix-test-app')
+        with DatabaseSession('app_named') as db:
+            self.assertEqual(db.execute_fetchscalar(
+                "SELECT application_name FROM pg_stat_activity WHERE pid = pg_backend_pid()"), 'caddix-test-app')
 
 
 if __name__ == '__main__':

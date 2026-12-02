@@ -1,7 +1,10 @@
 import time
 import threading
 import unittest
+from concurrent.futures import ThreadPoolExecutor
+
 import psycopg
+from psycopg.conninfo import conninfo_to_dict
 from psycopg.rows import dict_row, tuple_row
 
 import caddix
@@ -46,18 +49,24 @@ class TestConfigAndPool(unittest.TestCase):
         self.assertEqual(caddix.Setup.configs['analytics_db']['default_rowfactory'], tuple_row)
 
     def test_dsn_escaping_special_characters(self):
-        fresh_setup(
-            name='complex_auth',
-            databasename='caddix',
-            hostname='localhost',
-            username='caddix',
-            password='complex\'password"with spaces & symbols @#$%',
-            verbose=True
-        )
-        dsn = caddix.Setup.configs['complex_auth']['dsn']
-        self.assertIn("user=caddix", dsn)
-        self.assertIn("dbname=caddix", dsn)
-        self.assertIn("password='complex\\'password\"with spaces & symbols @#$%'", dsn)
+        password = 'complex\'password"with spaces & symbols @#$% =x'
+        fresh_setup(name='complex_auth', databasename='caddix', hostname='localhost', username='caddix',
+                    password=password, verbose=True)
+        parsed = conninfo_to_dict(caddix.Setup.configs['complex_auth']['dsn'])
+        self.assertEqual(parsed['password'], password)
+        self.assertEqual((parsed['user'], parsed['dbname'], parsed['host']), ('caddix', 'caddix', 'localhost'))
+
+    def test_defaults_and_unset_values(self):
+        fresh_setup(name='defaults_only', databasename='caddix')
+        cnf = caddix.Setup.configs['defaults_only']
+        parsed = conninfo_to_dict(cnf['dsn'])
+        # None values are left to libpq, not written as empty strings
+        for key in ('user', 'password', 'host', 'options', 'client_encoding'):
+            self.assertNotIn(key, parsed)
+        self.assertEqual(parsed['port'], '5432')
+        self.assertEqual(parsed['connect_timeout'], '10')
+        self.assertEqual((cnf['ttl'], cnf['max_connections'], cnf['verbose'], cnf['pre_ping']), (10, 10, False, False))
+        self.assertIs(cnf['default_rowfactory'], dict_row)
 
     def test_optional_client_encoding_in_dsn(self):
         from psycopg.conninfo import conninfo_to_dict
@@ -97,87 +106,96 @@ class TestConfigAndPool(unittest.TestCase):
             caddix.Setup.configs['dict_iface']['dsn'] = 'dbname=evil'
         self.assertEqual(caddix.Setup.configs['dict_iface']['dsn'], original_dsn)
 
-    def test_pool_connection_creation_and_reuse(self):
-        fresh_setup(
-            name='pool_test',
-            databasename='caddix',
-            hostname='localhost',
-            username='caddix',
-            password='caddix',
-            max_connections=5,
-            ttl=10
-        )
-        
-        # Acquire connection via DatabaseSession
-        with caddix.DatabaseSession('pool_test') as db1:
-            con1_id = id(db1.con)
-            db1.execute("SELECT 1")
+    @staticmethod
+    def _pid(profile):
+        with caddix.DatabaseSession(profile) as db:
+            return db.execute_fetchscalar("SELECT pg_backend_pid()")
 
-        # Acquire again - should reuse the same connection
-        with caddix.DatabaseSession('pool_test') as db2:
-            con2_id = id(db2.con)
-            db2.execute("SELECT 1")
+    def test_pool_reuses_open_connection(self):
+        fresh_setup(name='pool_test', databasename='caddix', hostname='localhost', username='caddix',
+                    password='caddix', max_connections=5, ttl=10)
+        first = self._pid('pool_test')
+        self.assertEqual([self._pid('pool_test') for _ in range(5)], [first] * 5)
 
-        self.assertEqual(con1_id, con2_id)
+    def test_ttl_is_absolute_age_not_idle_time(self):
+        fresh_setup(name='pool_ttl_test', databasename='caddix', hostname='localhost', username='caddix',
+                    password='caddix', max_connections=5, ttl=1.0)
+        first = self._pid('pool_ttl_test')
+        time.sleep(0.6)
+        # Still younger than ttl: reused, and this use does not reset the age
+        self.assertEqual(self._pid('pool_ttl_test'), first)
+        time.sleep(0.6)
+        # Older than ttl although it was used 0.6 s ago: replaced
+        self.assertNotEqual(self._pid('pool_ttl_test'), first)
 
-    def test_pool_ttl_expiration(self):
-        fresh_setup(
-            name='pool_ttl_test',
-            databasename='caddix',
-            hostname='localhost',
-            username='caddix',
-            password='caddix',
-            max_connections=5,
-            ttl=1  # 1 second TTL
-        )
-        
-        with caddix.DatabaseSession('pool_ttl_test') as db1:
-            con1_id = id(db1.con)
+    def test_expired_connection_is_closed_not_leaked(self):
+        fresh_setup(name='pool_ttl_close', databasename='caddix', hostname='localhost', username='caddix',
+                    password='caddix', max_connections=5, ttl=0.2)
+        with caddix.DatabaseSession('pool_ttl_close') as db:
+            old_con = db.con
+        time.sleep(0.3)
+        with caddix.DatabaseSession('pool_ttl_close') as db:
+            self.assertIsNot(db.con, old_con)
+        self.assertTrue(old_con.closed)
 
-        # Wait for TTL to expire
-        time.sleep(1.2)
+    def test_pool_never_waits_and_keeps_at_most_max_connections_idle(self):
+        fresh_setup(name='pool_limit', databasename='caddix', hostname='localhost', username='caddix',
+                    password='caddix', max_connections=2)
+        sessions = [caddix.DatabaseSession('pool_limit') for _ in range(4)]
+        pids = {s.execute_fetchscalar("SELECT pg_backend_pid()") for s in sessions}
+        self.assertEqual(len(pids), 4)      # four active connections despite max_connections=2
+        connections = [s.con for s in sessions]
+        for s in sessions:
+            s.close()
+        self.assertEqual(PGPool.queues['pool_limit'].qsize(), 2)
+        self.assertEqual([c.closed for c in connections], [False, False, True, True])
 
-        # Getting connection after TTL expired should discard old and create a fresh one
-        with caddix.DatabaseSession('pool_ttl_test') as db2:
-            con2_id = id(db2.con)
+    def test_dirty_connection_is_rolled_back_before_reuse(self):
+        fresh_setup(name='pool_dirty', databasename='caddix', hostname='localhost', username='caddix',
+                    password='caddix', max_connections=1)
+        # Bypass the session (which rolls back on close) and return a connection mid-transaction
+        pool = PGPool('pool_dirty')
+        pool.con.execute("SELECT 1")
+        self.assertNotEqual(pool.con.info.transaction_status, psycopg.pq.TransactionStatus.IDLE)
+        pool.release(pool.con, pool.expire)
+        with caddix.DatabaseSession('pool_dirty') as db:
+            self.assertIs(db.con, pool.con)
+            self.assertEqual(db.con.info.transaction_status, psycopg.pq.TransactionStatus.IDLE)
 
-        self.assertNotEqual(con1_id, con2_id)
+    def test_closed_connection_is_not_returned_to_pool(self):
+        fresh_setup(name='pool_closed', databasename='caddix', hostname='localhost', username='caddix',
+                    password='caddix', max_connections=3)
+        with caddix.DatabaseSession('pool_closed') as db:
+            db.con.close()
+        self.assertEqual(PGPool.queues['pool_closed'].qsize(), 0)
+        with caddix.DatabaseSession('pool_closed') as db:
+            self.assertEqual(db.execute_fetchscalar("SELECT 1"), 1)
+
+    def test_unknown_profile_in_pool_raises_key_error(self):
+        with self.assertRaises(KeyError):
+            PGPool('no_such_profile_for_pool')
 
     def test_pool_thread_safety(self):
-        fresh_setup(
-            name='pool_thread_test',
-            databasename='caddix',
-            hostname='localhost',
-            username='caddix',
-            password='caddix',
-            max_connections=10,
-            ttl=10
-        )
+        fresh_setup(name='pool_thread_test', databasename='caddix', hostname='localhost', username='caddix',
+                    password='caddix', max_connections=4, ttl=10)
 
-        errors = []
-        acquired_conns = []
+        def worker(n):
+            pids = []
+            for i in range(20):
+                with caddix.DatabaseSession('pool_thread_test') as db:
+                    self.assertEqual(db.execute_fetchscalar("SELECT %s::int", (n * 100 + i,)), n * 100 + i)
+                    pids.append(db.execute_fetchscalar("SELECT pg_backend_pid()"))
+            return pids
 
-        def worker():
-            try:
-                for _ in range(5):
-                    with caddix.DatabaseSession('pool_thread_test') as db:
-                        acquired_conns.append(id(db.con))
-                        db.execute("SELECT 1")
-                        res = db.fetchone()
-                        if list(res.values())[0] != 1:
-                            errors.append(f"Unexpected result: {res}")
-                    time.sleep(0.01)
-            except Exception as e:
-                errors.append(str(e))
+        with ThreadPoolExecutor(max_workers=8) as executor:
+            # .result() re-raises any exception or failed assertion from a worker thread
+            all_pids = [pid for future in [executor.submit(worker, n) for n in range(8)]
+                        for pid in future.result()]
 
-        threads = [threading.Thread(target=worker) for _ in range(8)]
-        for t in threads:
-            t.start()
-        for t in threads:
-            t.join()
-
-        self.assertEqual(len(errors), 0, f"Thread safety errors occurred: {errors}")
-        self.assertGreater(len(acquired_conns), 0)
+        self.assertEqual(len(all_pids), 160)
+        # Connections were reused across threads, and the pool never holds more than max_connections
+        self.assertLess(len(set(all_pids)), 160)
+        self.assertLessEqual(PGPool.queues['pool_thread_test'].qsize(), 4)
 
     def test_duplicate_profile_name_is_rejected(self):
         fresh_setup(name='dup_profile', databasename='caddix', hostname='localhost',

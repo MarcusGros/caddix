@@ -45,13 +45,19 @@ class TestCRUDOperations(unittest.TestCase):
 
             # Filtered by category
             books = db.select_all('test_crud_table', category='books')
-            self.assertEqual(len(books), 2)
-            self.assertEqual(books[0]['name'], 'Book A')
-            self.assertEqual(books[1]['name'], 'Book B')
+            self.assertCountEqual([b['name'] for b in books], ['Book A', 'Book B'])
 
-            # Projected columns
+            # Projected columns: only the requested keys are returned
             names = db.select_all('test_crud_table', columns=['name', 'price'], category='books')
-            self.assertEqual(names[0], {'name': 'Book A', 'price': Decimal('19.99')})
+            self.assertCountEqual(names, [{'name': 'Book A', 'price': Decimal('19.99')},
+                                          {'name': 'Book B', 'price': Decimal('29.99')}])
+
+            # Several filters are combined with AND
+            self.assertEqual([r['name'] for r in db.select_all('test_crud_table', category='stationery',
+                                                               in_stock=True)], ['Notebook Y'])
+            # Column lists as comma-separated string
+            self.assertEqual(db.select_one('test_crud_table', columns='name, price', name='Pen X'),
+                             {'name': 'Pen X', 'price': Decimal('3.50')})
 
     def test_select_one(self):
         with DatabaseSession() as db:
@@ -66,8 +72,12 @@ class TestCRUDOperations(unittest.TestCase):
 
     def test_select_many(self):
         with DatabaseSession() as db:
-            rows = db.select_many('test_crud_table', 2, category='books')
-            self.assertEqual(len(rows), 2)
+            # 4 rows match; size limits the result
+            self.assertEqual(len(db.select_many('test_crud_table', 3)), 3)
+            self.assertEqual(len(db.select_many('test_crud_table', 10)), 4)
+            for bad_size in (0, -1, None):
+                with self.assertRaises(caddix.CaddixSessionError):
+                    db.select_many('test_crud_table', bad_size)
 
     def test_select_scalar(self):
         with DatabaseSession() as db:
@@ -77,7 +87,8 @@ class TestCRUDOperations(unittest.TestCase):
     def test_select_list(self):
         with DatabaseSession() as db:
             names = db.select_list('test_crud_table', 'name', in_stock=True)
-            self.assertListEqual(names, ['Book A', 'Book B', 'Notebook Y'])
+            self.assertCountEqual(names, ['Book A', 'Book B', 'Notebook Y'])
+            self.assertEqual(db.select_list('test_crud_table', 'name', name='nobody'), [])
 
     def test_select_dict(self):
         with DatabaseSession() as db:
@@ -263,6 +274,73 @@ class TestCRUDOperations(unittest.TestCase):
                 db.delete('test_underscore_table', where={})
             db.execute('DROP TABLE test_underscore_table')
             db.commit()
+
+    def test_none_filters_mean_is_null(self):
+        with DatabaseSession() as db:
+            db.insert('test_crud_table', name='No Category', category=None, price=1)
+            self.assertEqual([r['name'] for r in db.select_all('test_crud_table', category=None)], ['No Category'])
+            self.assertTrue(db.exists('test_crud_table', category=None))
+            self.assertEqual(db.update('test_crud_table', values={'price': 2}, category=None, returning='name'),
+                             [{'name': 'No Category'}])
+            self.assertEqual(db.delete('test_crud_table', category=None, returning='name'),
+                             [{'name': 'No Category'}])
+            self.assertFalse(db.exists('test_crud_table', category=None))
+            self.assertEqual(db.execute_fetchscalar("SELECT count(*) FROM test_crud_table"), 4)
+
+    def test_update_check_changes_treats_null_correctly(self):
+        with DatabaseSession() as db:
+            db.update('test_crud_table', values={'category': None}, name='Book A')
+            # NULL -> NULL is not a change, NULL -> value is
+            self.assertEqual(db.update('test_crud_table', values={'category': None}, name='Book A',
+                                       check_changes=True, returning='id'), [])
+            self.assertEqual(len(db.update('test_crud_table', values={'category': 'x'}, name='Book A',
+                                           check_changes=True, returning='id')), 1)
+
+    def test_update_affects_only_matching_rows(self):
+        with DatabaseSession() as db:
+            updated = db.update('test_crud_table', values={'price': 1}, returning='name', category='books')
+            self.assertCountEqual([r['name'] for r in updated], ['Book A', 'Book B'])
+            self.assertEqual(db.select_dict('test_crud_table', 'name', 'price', category='stationery'),
+                             {'Pen X': Decimal('3.50'), 'Notebook Y': Decimal('12.00')})
+            self.assertEqual(db.update('test_crud_table', values={'price': 1}, returning='id', name='nobody'), [])
+
+    def test_crud_does_not_commit(self):
+        with DatabaseSession() as db:
+            db.insert('test_crud_table', name='temp')
+            db.update('test_crud_table', values={'price': 0}, name='Book A')
+            db.delete('test_crud_table', name='Book B')
+        with DatabaseSession() as db:
+            self.assertFalse(db.exists('test_crud_table', name='temp'))
+            self.assertEqual(db.select_scalar('test_crud_table', 'price', name='Book A'), Decimal('19.99'))
+            self.assertTrue(db.exists('test_crud_table', name='Book B'))
+
+    def test_schema_qualified_tables(self):
+        with DatabaseSession() as db:
+            db.execute("DROP SCHEMA IF EXISTS crud_schema CASCADE")
+            db.execute("CREATE SCHEMA crud_schema")
+            db.execute('CREATE TABLE crud_schema.items (id int primary key, "Name" text)')
+            db.commit()
+        try:
+            with DatabaseSession() as db:
+                db.insert('crud_schema.items', id=1, Name='Mixed Case')
+                db.insert_batch('crud_schema.items', [{'id': 2, 'Name': 'b'}])
+                db.upsert_batch('crud_schema.items', [{'id': 2, 'Name': 'B'}], conflict_columns='id')
+                db.update('crud_schema.items', values={'Name': 'one'}, id=1)
+                self.assertEqual(db.select_dict('crud_schema.items', 'id', 'Name'), {1: 'one', 2: 'B'})
+                self.assertTrue(db.exists('crud_schema.items', id=2))
+                self.assertFalse(db.exists('crud_schema.missing'))
+                self.assertFalse(db.exists('missing_schema.items'))
+                db.delete('crud_schema.items', id=2)
+                self.assertEqual(db.select_list('crud_schema.items', 'id'), [1])
+                desc = db.tabledesc('crud_schema.items', asdict=True)
+                self.assertTrue(desc['id']['primarykey'])
+                self.assertEqual(desc['Name']['type'], 'text')
+                # The unqualified name is not found because it is not in "public"
+                self.assertEqual(db.tabledesc('items'), [])
+        finally:
+            with DatabaseSession() as db:
+                db.execute("DROP SCHEMA crud_schema CASCADE")
+                db.commit()
 
 
 if __name__ == '__main__':

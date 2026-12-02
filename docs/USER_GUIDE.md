@@ -211,6 +211,8 @@ finally:
     db.close()   # rolls back anything uncommitted and returns the connection to the pool
 ```
 
+After `close()` the session is finished: further calls raise `CaddixSessionError`, because the connection may already belong to another session.
+
 ### Transaction Lifetime
 
 Caddix uses psycopg's default, non-autocommit mode:
@@ -283,6 +285,14 @@ with caddix.DatabaseSession() as db:
             {'action': 'LOGOUT', 'uid': 2},
         ]
     )
+
+    # Collect RETURNING rows of every execution
+    db.executemany(
+        "INSERT INTO audit_log (action, user_id) VALUES (%(action)s, %(uid)s) RETURNING id",
+        [{'action': 'LOGIN', 'uid': 3}, {'action': 'LOGIN', 'uid': 4}],
+        returning=True,
+    )
+    new_ids = db.fetchall_results()   # rows from both inserts
     db.commit()
 ```
 
