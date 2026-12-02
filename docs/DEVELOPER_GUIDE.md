@@ -23,10 +23,10 @@ Caddix is designed as a lightweight, high-performance abstraction layer built on
 caddix/
 ├── caddix/
 │   ├── __init__.py       # Package entry point, versioning, public exports (__all__)
-│   ├── base.py           # DatabaseSession, CaddixError, CaddixSessionError
+│   ├── base.py           # DatabaseSession
+│   ├── errors.py         # CaddixError, CaddixSessionError
 │   ├── config.py         # Configs (Setup) – Configuration storage & DSN building
 │   ├── pool.py           # PGPool – Connection lifecycle & queue management
-│   ├── stores.py         # Global dictionaries (configs, queues)
 │   └── utils.py          # SQL query builders & helper functions
 ├── Tests/
 │   ├── test_batch_bulk.py
@@ -37,7 +37,8 @@ caddix/
 │   ├── test_row_factories.py
 │   ├── test_security_penetration.py
 │   ├── test_session_basics.py
-│   └── test_stress_concurrency.py
+│   ├── test_stress_concurrency.py
+│   └── test_stress.py    # opt-in, CADDIX_STRESS=1
 ├── docs/                 # User guide, API reference, architecture & developer documentation
 │   ├── API_REFERENCE.md
 │   ├── ARCHITECTURE.md
@@ -50,11 +51,12 @@ caddix/
 ### Module Responsibilities in Detail:
 
 - **`caddix/config.py` (`Configs` / `Setup`)**:
-  - Stores database configurations in the class-level attribute `Configs.configs` keyed by unique configuration names (default: `'default'`).
-  - Constructs formatted PostgreSQL connection strings / DSNs: `postgresql://user:pass@host:port/dbname?connect_timeout=...&application_name=...`.
+  - Stores database configurations in the private class-level dict `Configs._configs`, keyed by unique configuration names (default: `'default'`). Each profile is stored as a `MappingProxyType`. `Configs.configs` is a read-only `MappingProxyType` view of that dict and is what the rest of the library reads.
+  - Refuses a second registration of an existing name with `CaddixSessionError` (check and insert under `Configs._lock`). Item assignment on an instance (`__setitem__`) always raises; read access (`[]`, `in`, `len`, `get`) is allowed.
+  - Constructs libpq key/value connection strings with `psycopg.conninfo.make_conninfo` (`dbname=... user=... host=... port=... connect_timeout=... application_name=...`).
 
 - **`caddix/pool.py` (`PGPool`)**:
-  - Manages dedicated connection queues (`queue.Queue`) per configuration name in `queues`.
+  - Manages dedicated connection queues (`queue.Queue`) per configuration name in the class attribute `PGPool.queues`.
   - Pairs each connection (`psycopg.Connection`) with an expiration timestamp (`expire = time.time() + ttl`).
   - Handles automatic reconnection and cleanup when a pooled connection has expired.
 
@@ -68,7 +70,8 @@ caddix/
   - `build_select_query(con, tablename, columns, **kwargs)`: Builds a parameterized SELECT query using `psycopg.sql.Identifier` and dynamic parameter mapping.
   - `build_call_func_query(con, funcname, as_table, *args, **kwargs)`: Constructs safe stored function calls (`SELECT * FROM fn(...)` or `SELECT fn(...)`) supporting positional and named parameters.
   - `build_call_proc_query(con, procname, *args, **kwargs)`: Constructs safe stored procedure calls (`CALL proc(...)`).
-  - `simple_where_builder(**kwargs)` & `simple_query_builder(...)`: Utility query generators.
+  - `build_insert_query`, `build_update_query`, `build_delete_query`, `build_update_batch_query`, `build_upsert_batch_query`: CRUD and batch statement builders.
+  - `get_column_names(db, tablename)`: Reads column names from `information_schema` (used by tests).
 
 ---
 
@@ -128,7 +131,9 @@ where `set_clause` maps each non-conflict column to `col = EXCLUDED.col`.
   - `e.orig`: The underlying `psycopg.Error` instance.
   - Output: Displays the executed SQL query, parameter values, and error category when `verbose=True` (default is `verbose=False` to prevent sensitive query leaks in production).
 - **`CaddixSessionError`**:
-  Raised for logical or usage errors within the session (e.g. missing required keys in batch updates or invalid arguments).
+  Raised for logical or usage errors within the session (e.g. a duplicate profile name in `Setup`, `update()`/`delete()` without filters and without `allow_all=True`, missing required keys in batch updates or invalid arguments).
+- **Logging**: `execute()`, `executemany()` and the COPY path of `insert_batch()` log the statement at DEBUG level on the `caddix` logger (guarded by `log.isEnabledFor`). Parameters are only logged when the profile has `verbose=True`.
+- **`exists()`**: Runs under `SAVEPOINT caddix_exists` when the connection is inside a transaction, so an `UndefinedTable` error only rolls back to the savepoint.
 
 ---
 
@@ -161,6 +166,9 @@ uv run python -m unittest discover -s Tests
 ```
 
 ### Standard test results
+
+The standard suite currently contains 90 tests (plus 4 opt-in stress tests). The
+results below were recorded for version 1.1.1, which had 85 tests.
 
 On 2026-11-24, the standard pytest suite was run on Linux for every combination
 of the Python and PostgreSQL versions below. Each run used a fresh database in
@@ -245,5 +253,11 @@ uv build
    Never use raw string interpolation (e.g. `f"SELECT {col} FROM {table}"`) without proper `psycopg.sql.Identifier` wrapping and parameterized values.
 3. **Documentation**:
    Every new public method added to `DatabaseSession` must be documented in `docs/USER_GUIDE.md` with usage examples and in `docs/API_REFERENCE.md`.
-4. **Code Consistency**:
+4. **Narrow Exceptions Only**:
+   Never catch `Exception` or other broad types. Catch explicit types such as `psycopg.Error`, `queue.Empty` or `queue.Full`.
+5. **One Registration per Profile Name**:
+   `Setup` refuses an already registered name. Tests register profiles through `Tests/testhelpers.py::fresh_setup`, which removes an earlier registration from the private `Configs._configs` and closes its idle connections first; never use that pattern in library code.
+6. **Destructive Defaults**:
+   Operations that can affect a whole table without filters (`update()`, `delete()`) must require `allow_all=True`.
+7. **Code Consistency**:
    Follow PEP 8 conventions, maintain comprehensive type annotations, and ensure all existing and new unit tests pass before submitting changes.

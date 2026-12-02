@@ -4,6 +4,7 @@ import psycopg
 from psycopg.rows import class_row, tuple_row
 
 import caddix
+from testhelpers import fresh_setup
 
 
 @dataclass
@@ -16,7 +17,7 @@ class TestFunctionsAndProcedures(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls):
-        caddix.Setup(databasename='caddix', hostname='localhost', username='caddix', password='caddix', verbose=True)
+        fresh_setup(databasename='caddix', hostname='localhost', username='caddix', password='caddix', verbose=True)
         with caddix.DatabaseSession() as db:
             db.execute("DROP TABLE IF EXISTS test_fn_proc_table CASCADE")
             db.execute("CREATE TABLE test_fn_proc_table (id serial primary key, val text)")

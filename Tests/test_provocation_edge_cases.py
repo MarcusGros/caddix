@@ -2,6 +2,7 @@ from decimal import Decimal
 import unittest
 import psycopg
 import caddix
+from testhelpers import fresh_setup
 from caddix.base import DatabaseSession, CaddixError, CaddixSessionError
 
 
@@ -9,7 +10,7 @@ class TestProvocationAndEdgeCases(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls):
-        caddix.Setup(
+        fresh_setup(
             name='prov_test',
             databasename='caddix',
             hostname='localhost',

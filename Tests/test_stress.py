@@ -61,7 +61,7 @@ class TestStressIntegration(unittest.TestCase):
                         break
                     con.close()
         finally:
-            Configs.configs.pop(self.profile, None)
+            Configs._configs.pop(self.profile, None)
 
     def mixed_workload(self, worker_id):
         rng = random.Random(73129 + worker_id)

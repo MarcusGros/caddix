@@ -13,6 +13,7 @@
 - **Boilerplate-Free CRUD**: High-level Python methods for querying, inserting, updating, and deleting rows without writing raw SQL strings for simple tasks.
 - **Built-in Connection Pooling**: Thread-safe connection pool with configurable Time-To-Live (`TTL`), automatic health checks, and reconnects.
 - **Transaction Safety (Rollback-by-Default)**: Sessions automatically roll back uncommitted changes when exiting context manager blocks or on unhandled exceptions.
+- **Accident Protection**: `update()` and `delete()` without WHERE filters refuse to run unless you pass `allow_all=True`.
 - **SQL-Injection Safe**: Secure SQL generation using `psycopg.sql.Identifier` and strict parameter binding.
 - **Blazing Fast Mass Ingestion**: `insert_batch` leverages native PostgreSQL `COPY FROM STDIN` streaming for inserting thousands of records in milliseconds.
 - **Rich Row Factories**: Easily map rows to Python `dict`, `tuple`, `namedtuple`, or custom `@dataclass` objects.

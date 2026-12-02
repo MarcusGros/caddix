@@ -5,6 +5,7 @@ import psycopg
 from psycopg.rows import dict_row, tuple_row
 
 import caddix
+from testhelpers import fresh_setup
 from caddix.config import Configs
 from caddix.pool import PGPool
 
@@ -13,7 +14,7 @@ class TestConfigAndPool(unittest.TestCase):
 
     def test_setup_single_and_multi_config(self):
         # Default config (without verbose -> defaults to False)
-        caddix.Setup(
+        fresh_setup(
             databasename='caddix',
             hostname='localhost',
             username='caddix',
@@ -29,7 +30,7 @@ class TestConfigAndPool(unittest.TestCase):
         self.assertEqual(caddix.Setup.configs['default']['verbose'], False)
 
         # Secondary named config with explicit verbose=True
-        caddix.Setup(
+        fresh_setup(
             name='analytics_db',
             databasename='caddix',
             hostname='localhost',
@@ -45,7 +46,7 @@ class TestConfigAndPool(unittest.TestCase):
         self.assertEqual(caddix.Setup.configs['analytics_db']['default_rowfactory'], tuple_row)
 
     def test_dsn_escaping_special_characters(self):
-        caddix.Setup(
+        fresh_setup(
             name='complex_auth',
             databasename='caddix',
             hostname='localhost',
@@ -61,21 +62,43 @@ class TestConfigAndPool(unittest.TestCase):
     def test_optional_client_encoding_in_dsn(self):
         from psycopg.conninfo import conninfo_to_dict
 
-        caddix.Setup(name='encoding_default', databasename='caddix')
-        caddix.Setup(name='encoding_explicit', databasename='caddix', client_encoding='WIN1252')
+        fresh_setup(name='encoding_default', databasename='caddix')
+        fresh_setup(name='encoding_explicit', databasename='caddix', client_encoding='WIN1252')
 
         self.assertNotIn('client_encoding', conninfo_to_dict(Configs.configs['encoding_default']['dsn']))
         self.assertEqual(conninfo_to_dict(Configs.configs['encoding_explicit']['dsn'])['client_encoding'], 'WIN1252')
 
     def test_configs_store_dict_interface(self):
+        fresh_setup(name='dict_iface', databasename='db1')
         configs = Configs()
-        configs['primary'] = {'dbname': 'db1', 'dsn': 'dbname=db1'}
-        self.assertIn('primary', configs)
-        self.assertEqual(configs['primary']['dbname'], 'db1')
+        self.assertIn('dict_iface', configs)
+        self.assertEqual(configs['dict_iface']['dbname'], 'db1')
+        self.assertEqual(configs.get('missing_profile'), None)
         self.assertEqual(len(configs), len(Configs.configs))
 
+        # Direct assignment is blocked for new and existing names
+        for key in ('primary', 'dict_iface'):
+            with self.assertRaises(caddix.CaddixSessionError):
+                configs[key] = {'dbname': 'other', 'dsn': 'dbname=other'}
+        self.assertNotIn('primary', configs)
+        self.assertEqual(configs['dict_iface']['dbname'], 'db1')
+
+        # The class-level registry is a read-only view
+        for registry in (caddix.Setup.configs, configs.configs):
+            with self.assertRaises(TypeError):
+                registry['primary'] = {'dbname': 'other'}
+            with self.assertRaises(AttributeError):
+                registry.pop('dict_iface')
+        self.assertEqual(caddix.Setup.configs['dict_iface']['dbname'], 'db1')
+
+        # Each registered profile is read-only as well
+        original_dsn = caddix.Setup.configs['dict_iface']['dsn']
+        with self.assertRaises(TypeError):
+            caddix.Setup.configs['dict_iface']['dsn'] = 'dbname=evil'
+        self.assertEqual(caddix.Setup.configs['dict_iface']['dsn'], original_dsn)
+
     def test_pool_connection_creation_and_reuse(self):
-        caddix.Setup(
+        fresh_setup(
             name='pool_test',
             databasename='caddix',
             hostname='localhost',
@@ -98,7 +121,7 @@ class TestConfigAndPool(unittest.TestCase):
         self.assertEqual(con1_id, con2_id)
 
     def test_pool_ttl_expiration(self):
-        caddix.Setup(
+        fresh_setup(
             name='pool_ttl_test',
             databasename='caddix',
             hostname='localhost',
@@ -121,7 +144,7 @@ class TestConfigAndPool(unittest.TestCase):
         self.assertNotEqual(con1_id, con2_id)
 
     def test_pool_thread_safety(self):
-        caddix.Setup(
+        fresh_setup(
             name='pool_thread_test',
             databasename='caddix',
             hostname='localhost',
@@ -156,6 +179,29 @@ class TestConfigAndPool(unittest.TestCase):
         self.assertEqual(len(errors), 0, f"Thread safety errors occurred: {errors}")
         self.assertGreater(len(acquired_conns), 0)
 
+    def test_duplicate_profile_name_is_rejected(self):
+        fresh_setup(name='dup_profile', databasename='caddix', hostname='localhost',
+                    username='caddix', password='caddix', max_connections=2)
+        with caddix.DatabaseSession('dup_profile') as db:
+            pooled = db.con
+
+        # Same name again, whether with identical or different settings, is refused
+        for kwargs in ({'max_connections': 2}, {'max_connections': 5}):
+            with self.assertRaises(caddix.CaddixSessionError) as ctx:
+                caddix.Setup(name='dup_profile', databasename='caddix', hostname='localhost',
+                             username='caddix', password='caddix', **kwargs)
+            self.assertIn('already registered', str(ctx.exception))
+
+        # Original profile and its open pooled connection stay untouched
+        self.assertEqual(Configs.configs['dup_profile']['max_connections'], 2)
+        with caddix.DatabaseSession('dup_profile') as db:
+            self.assertIs(db.con, pooled)
+
+    def test_setup_without_databasename_registers_nothing(self):
+        before = len(Configs.configs)
+        caddix.Setup(name='no_db_profile')
+        self.assertNotIn('no_db_profile', Configs.configs)
+        self.assertEqual(len(Configs.configs), before)
 
 if __name__ == '__main__':
     unittest.main()

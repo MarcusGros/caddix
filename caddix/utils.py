@@ -84,39 +84,6 @@ def get_column_names(db, tablename: str) -> list[str]:
     return [r[0] for r in res]
 
 
-def simple_where_builder(**kwargs) -> str:
-    if not kwargs:
-        return ''
-    tmp = []
-    for k, v in kwargs.items():
-        if v is None:
-            tmp.append(f'"{k}" IS NULL')
-        else:
-            tmp.append(f'"{k}"=%({k})s')
-    return 'WHERE ' + ' AND '.join(tmp)
-
-
-def simple_query_builder(tablename: str, columns: Sequence[str] | str | None = None, **kwargs) -> str:
-    if columns is None or columns == ['*'] or columns == ('*',) or columns == '*':
-        cols_str = '*'
-    elif isinstance(columns, str):
-        cols_str = columns
-    else:
-        cols_str = ', '.join(f'"{c}"' if c != '*' else '*' for c in columns)
-
-    if '.' in tablename:
-        table_str = '.'.join(f'"{part}"' for part in tablename.split('.'))
-    else:
-        table_str = f'"{tablename}"'
-
-    query = [f"SELECT {cols_str} FROM {table_str}"]
-    if kwargs:
-        where_clause = simple_where_builder(**kwargs)
-        if where_clause:
-            query.append(where_clause)
-    return ' '.join(query)
-
-
 def build_call_func_query(con, funcname: str, as_table: bool = True, *args, **kwargs):
     fn_sql = _sql_table(funcname)
     arg_items = []

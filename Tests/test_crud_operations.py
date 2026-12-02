@@ -1,6 +1,7 @@
 from decimal import Decimal
 import unittest
 import caddix
+from testhelpers import fresh_setup
 from caddix.base import DatabaseSession
 
 
@@ -8,7 +9,7 @@ class TestCRUDOperations(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls):
-        caddix.Setup(
+        fresh_setup(
             databasename='caddix',
             hostname='localhost',
             username='caddix',
@@ -189,6 +190,21 @@ class TestCRUDOperations(unittest.TestCase):
             remaining = db.select_all('test_crud_table')
             self.assertEqual(len(remaining), 0)
             db.commit()
+
+    def test_update_safety_protection(self):
+        with DatabaseSession() as db:
+            # Updating all rows without criteria and without allow_all=True must raise CaddixSessionError
+            with self.assertRaises(caddix.CaddixSessionError) as ctx:
+                db.update('test_crud_table', values={'in_stock': False})
+            self.assertIn("allow_all=True", str(ctx.exception))
+
+            # Empty values still run no query and do not raise
+            self.assertEqual(db.update('test_crud_table', values={}), 0)
+
+            # Explicit allow_all=True updates every row
+            updated = db.update('test_crud_table', values={'in_stock': False}, allow_all=True, returning='id')
+            self.assertEqual(len(updated), 4)
+            self.assertEqual(db.select_list('test_crud_table', 'in_stock'), [False] * 4)
 
     def test_reserved_keywords_in_column_names(self):
         with DatabaseSession() as db:

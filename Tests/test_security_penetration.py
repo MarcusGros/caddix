@@ -1,5 +1,6 @@
 import unittest
 import caddix
+from testhelpers import fresh_setup
 from caddix.base import DatabaseSession, CaddixError
 
 
@@ -7,7 +8,7 @@ class TestSecurityPenetration(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls):
-        caddix.Setup(
+        fresh_setup(
             name='pen_test_secure',
             databasename='caddix',
             hostname='localhost',
@@ -15,7 +16,7 @@ class TestSecurityPenetration(unittest.TestCase):
             password='caddix',
             verbose=True
         )
-        caddix.Setup(
+        fresh_setup(
             name='pen_test_redacted',
             databasename='caddix',
             hostname='localhost',
@@ -172,7 +173,7 @@ class TestSecurityPenetration(unittest.TestCase):
 
     def test_dsn_injection_with_malicious_credentials(self):
         # Attacker trying to inject connection options like sslmode=disable or host redirects
-        caddix.Setup(
+        fresh_setup(
             name='pen_dsn_inject',
             databasename='caddix',
             hostname='localhost',

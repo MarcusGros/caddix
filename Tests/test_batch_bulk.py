@@ -1,5 +1,6 @@
 import unittest
 import caddix
+from testhelpers import fresh_setup
 from caddix.base import DatabaseSession
 
 
@@ -7,7 +8,7 @@ class TestBatchAndBulk(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls):
-        caddix.Setup(
+        fresh_setup(
             databasename='caddix',
             hostname='localhost',
             username='caddix',

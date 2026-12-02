@@ -134,7 +134,18 @@ Caddix manages connections via a thread-safe `queue.Queue` backed pool.
 - **TTL Expiration**: If a borrowed connection has exceeded its TTL timestamp, it is cleanly closed and a fresh connection is established.
 - **Standalone Connection**: You can obtain a direct, unmanaged `psycopg.Connection` using `single_connect()` if needed:
   ```python
-  raw_conn = caddix.PGPool(configname='default').single_connect()
+  with caddix.PGPool(configname='default') as pool:
+      raw_conn = pool.single_connect()
+  try:
+      ...
+  finally:
+      raw_conn.close()
+  ```
+  Creating a `PGPool` checks out a pooled connection; the `with` block returns it.
+- **One Pool per Profile**: Each profile name owns exactly one pool, so a name can be registered with `Setup` only once. A second `Setup` call with an existing name raises `CaddixSessionError`, and so does assigning a profile directly via `Setup()['name'] = {...}`. `Setup.configs` and every profile in it are read-only. If code can run more than once (e.g. a notebook cell), guard it:
+  ```python
+  if 'reporting' not in caddix.Setup.configs:
+      caddix.Setup(databasename='reports', name='reporting')
   ```
 
 ---
@@ -407,7 +418,13 @@ with caddix.DatabaseSession() as db:
         id=42
     )
     db.commit()
+
+    # Intentionally updating all rows in a table requires allow_all=True
+    db.update('users', values={'newsletter': False}, allow_all=True)
+    db.commit()
 ```
+
+> 🛡️ **Safety Guard**: Calling `db.update('table_name', values=...)` without WHERE filter criteria raises a `CaddixSessionError`, just like `delete()`. To intentionally update all rows, pass `allow_all=True`.
 
 ### Deleting Rows (`delete`)
 
@@ -482,6 +499,8 @@ with caddix.DatabaseSession() as db:
     )
     db.commit()
 ```
+
+`where_columns` are compared with `=`. A row whose key column is NULL is never matched, even if the mapping contains `None` for that key.
 
 ### Batch Upsert / ON CONFLICT (`upsert_batch`)
 
@@ -657,6 +676,8 @@ with caddix.DatabaseSession() as db:
         print("An account with this email already exists.")
 ```
 
+If the table does not exist, `exists()` returns `False`. Inside a transaction with uncommitted changes it uses a savepoint, so those changes are kept.
+
 ### Inspect Table Structure (`tabledesc`)
 
 Read column names, data types, length, primary keys, foreign keys, and defaults directly from PostgreSQL's system catalog:
@@ -703,9 +724,20 @@ except caddix.CaddixError as e:
     print("Full Debug Message:\n", e)
 ```
 
+### Logging SQL Statements
+
+Caddix logs each statement at DEBUG level on the `caddix` logger. Parameters are only logged when the profile uses `verbose=True`, so switching on DEBUG logging in production does not expose values by itself:
+
+```python
+import logging
+
+logging.basicConfig()
+logging.getLogger('caddix').setLevel(logging.DEBUG)
+```
+
 ### Session Validation Errors (`CaddixSessionError`)
 
-Logical errors (e.g. calling `select_many()` without a size or missing columns during batch updates) raise a `CaddixSessionError`:
+Logical errors (e.g. registering a profile name twice, calling `select_many()` without a size, `update()`/`delete()` without filters and without `allow_all=True`, or missing columns during batch updates) raise a `CaddixSessionError`:
 
 ```python
 try:

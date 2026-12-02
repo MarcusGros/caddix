@@ -25,8 +25,8 @@ caddix/
 ├── __init__.py         # Package entry point, exports primary classes & row factories
 ├── config.py           # Configs (Setup) – Registration & management of DB configurations
 ├── pool.py             # PGPool – Thread-safe connection pool with queue & TTL management
-├── base.py             # DatabaseSession, CaddixError, CaddixSessionError – Core public API
-├── stores.py           # Global store dictionaries for registered configs and active pools
+├── base.py             # DatabaseSession – Core public API
+├── errors.py           # CaddixError, CaddixSessionError
 └── utils.py            # SQL query-building utilities with psycopg.sql
 ```
 
@@ -48,11 +48,11 @@ graph TD
 | Module | Primary Classes / Functions | Responsibility |
 |---|---|---|
 | `caddix/__init__.py` | Exports `Setup`, `DatabaseSession`, `PGPool`, row factories | Central import interface (`import caddix`) |
-| `caddix/config.py` | `Configs` (alias `Setup`) | Stores connection parameters, builds DSN strings, manages timeouts & defaults |
+| `caddix/config.py` | `Configs` (alias `Setup`) | Stores connection parameters (one registration per name), builds DSN strings, manages timeouts & defaults |
 | `caddix/pool.py` | `PGPool` | Provides thread-safe `psycopg.Connection` instances using `queue.Queue` with TTL-based expiration |
-| `caddix/base.py` | `DatabaseSession`, `CaddixError`, `CaddixSessionError` | Context manager for executing queries, transactions, CRUD, and bulk operations |
-| `caddix/utils.py` | `build_select_query`, `simple_where_builder`, `simple_query_builder`, `get_column_names` | Dynamic and secure SQL generation using `psycopg.sql.Identifier` |
-| `caddix/stores.py` | `configs`, `queues` | Global registry storage for named configurations and connection queues |
+| `caddix/base.py` | `DatabaseSession` | Context manager for executing queries, transactions, CRUD, and bulk operations |
+| `caddix/errors.py` | `CaddixError`, `CaddixSessionError` | Exception classes (re-exported by `caddix` and `caddix.base`) |
+| `caddix/utils.py` | `build_select_query`, `build_insert_query`, `build_update_query`, `build_delete_query`, batch/function builders, `get_column_names` | Dynamic and secure SQL generation using `psycopg.sql.Identifier` |
 
 ---
 
@@ -60,8 +60,9 @@ graph TD
 
 ### 3.1 Configuration Setup (`caddix.Setup`)
 1. The application invokes `caddix.Setup(...)`.
-2. A PostgreSQL DSN string (`postgresql://user:pass@host:port/dbname?...`) is constructed along with configuration options and stored in `Configs.configs[name]`.
+2. A libpq key/value connection string (`dbname=... user=... host=... port=... connect_timeout=... application_name=...`) is built with `psycopg.conninfo.make_conninfo` and stored with the other options in the class-level registry `Configs.configs[name]`. Idle connection queues live in the class-level mapping `PGPool.queues`.
 3. Multiple distinct configurations (e.g. `'default'`, `'analytics'`, `'replica'`) can be registered simultaneously.
+4. Each name can be registered only once (guarded by a lock); a second `Setup` with the same name raises `CaddixSessionError`. This keeps exactly one pool per registration.
 
 ### 3.2 Session Lifecycle (`caddix.DatabaseSession`)
 1. `with caddix.DatabaseSession(configname='default') as db:`
@@ -92,7 +93,7 @@ graph TD
 | **Cursor Fetching** | `fetchone()`, `fetchall()`, `fetchmany()`, `fetchscalar()`, `fetchlist()`, `fetchdict()` | Retrieves result rows from the last executed query in multiple structured formats. |
 | **Combined Execute & Fetch** | `execute_fetchone()`, `execute_fetchall()`, `execute_fetchmany()`, `execute_fetchscalar()`, `execute_fetchlist()`, `execute_fetchdict()` | Executes a query and returns results in a single step. |
 | **SQL-Free SELECT API** | `select_all()`, `select_one()`, `select_many()`, `select_scalar()`, `select_list()`, `select_dict()` | Automatically builds and runs secure SELECT statements based on filters and column lists. |
-| **CRUD Operations** | `insert()`, `update()`, `delete()` | Standard insertion, update, and deletion operations with optional `RETURNING` support. |
+| **CRUD Operations** | `insert()`, `update()`, `delete()` | Standard insertion, update, and deletion operations with optional `RETURNING` support. `update()` and `delete()` without filters require `allow_all=True`. |
 | **High-Speed Bulk Ingestion** | `insert_batch()`, `update_batch()`, `upsert_batch()` | Fast batch execution leveraging `COPY FROM STDIN` streaming and atomic `ON CONFLICT DO UPDATE`. |
 | **Stored Functions & Procedures** | `call_func()`, `call_proc()`, `func_all()`, `func_one()`, `func_scalar()`, `func_many()`, `func_list()`, `func_dict()` | Native and secure execution of PostgreSQL stored routines with positional and named arguments. |
-| **Introspection & Utilities** | `exists()`, `tabledesc()`, `__kwargs__()` | Fast row existence checks, schema introspection from system catalogs, and parameter sanitization. |
+| **Introspection & Utilities** | `exists()` (savepoint-protected inside transactions), `tabledesc()`, `__kwargs__()` | Fast row existence checks, schema introspection from system catalogs, and parameter sanitization. |

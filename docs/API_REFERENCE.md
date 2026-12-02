@@ -61,6 +61,12 @@ caddix.Setup(
 - `default_rowfactory` *(callable, optional)*: Default row factory for cursors (e.g. `dict_row`, `tuple_row`). Default: `dict_row`.
 - `client_encoding` *(str, optional)*: PostgreSQL client encoding passed to libpq. When set, Psycopg also uses it to decode connection errors; it affects successful sessions too. Default: unset.
 
+### Registration rules:
+- Each `name` can be registered only once. A second `Setup` call with an existing name raises `CaddixSessionError`, even with identical settings, because each profile owns exactly one connection pool.
+- `Setup(...)` without `databasename` registers nothing.
+- A `Setup` instance supports read access to all profiles (`setup['name']`, `'name' in setup`, `len(setup)`, `setup.get('name')`). Item assignment (`setup['name'] = {...}`) raises `CaddixSessionError`.
+- `Setup.configs` is a read-only view of all profiles, and each profile in it is read-only too. Writes raise `TypeError` (assignment) or `AttributeError` (`pop`, `update`, ...).
+
 ---
 
 ## 2. Connection Pool: `caddix.PGPool`
@@ -75,8 +81,10 @@ pool = caddix.PGPool(configname='default')
 - `configname`: Name of the configuration profile in use.
 - `con`: The active `psycopg.Connection` instance.
 - `expire`: Timestamp (`time.time()`) when the connection expires.
-- `single_connect()`: Creates and returns a new unpooled standalone connection.
+- `single_connect()`: Creates and returns a new unpooled standalone connection. The caller must close it.
+- `release(con, expire)`: Returns a connection to the idle queue; closes it instead if the queue is full.
 - Context Manager (`__enter__` / `__exit__`): Automatically checks in connection back into the queue upon exiting the block.
+- `PGPool.queues`: Class-level mapping of profile names to idle-connection queues, one per registered profile.
 
 ---
 
@@ -109,14 +117,17 @@ db.commit()
 
 ### Query Execution
 
-#### `execute(query: str, **kwargs)`
-Executes a single parameterized SQL statement.
-- `query` *(str)*: SQL query containing named placeholders (e.g. `%(user_id)s`).
-- `**kwargs`: Parameter key-value pairs matching placeholders.
+#### `execute(query, *args, **kwargs)`
+Executes a single parameterized SQL statement. Nothing is fetched or committed.
+- `query` *(str | psycopg.sql.Composable)*: SQL with `%s` or named `%(name)s` placeholders.
+- `*args`: Positional parameters. A single tuple, list or dict is passed to psycopg as-is; otherwise the arguments form a tuple.
+- `**kwargs`: Named parameters, used only when no `*args` are given. One leading underscore is stripped (`_from` → `from`).
+- Updates `last_query` and logs the statement at DEBUG level (see [Exceptions](#5-exceptions)).
 - *Error:* Raises `CaddixError` on SQL or database failure.
 
 ```python
 db.execute("SELECT * FROM users WHERE active = %(active)s", active=True)
+db.execute("SELECT * FROM users WHERE id = %s", 42)
 ```
 
 #### `executemany(query: str, values: list[dict])`
@@ -223,13 +234,18 @@ new_id = db.insert('users', returning='id', name='Alice', email='alice@example.c
 db.commit()
 ```
 
-#### `update(tablename: str, values: dict, returning: str = None, **kwargs)`
-Updates rows matching the WHERE conditions in `**kwargs`.
-- `values`: Dictionary of columns and new values to update.
-- `returning`: Optional `RETURNING` expression.
+#### `update(tablename: str, values: dict = None, returning=None, check_changes: bool = False, allow_all: bool = False, **kwargs)`
+Updates rows matching the WHERE conditions in `**kwargs` (`None` means `IS NULL`).
+- `values`: Dictionary of columns and new values to update. If empty, no query runs and `[]` (with `returning`) or `0` is returned.
+- `returning`: Optional column names or `'*'` for `RETURNING`.
+- `check_changes`: Only update rows where at least one supplied value differs (`IS DISTINCT FROM`).
+- `allow_all`: Safety flag. Must be `True` to update every row when no WHERE conditions are given. Otherwise `CaddixSessionError` is raised.
 - Returns list of updated rows if `returning` is provided, otherwise `None`.
 ```python
 db.update('users', values={'active': False}, role='guest')
+
+# Update all rows (requires allow_all=True)
+db.update('users', values={'newsletter': False}, allow_all=True)
 db.commit()
 ```
 
@@ -268,10 +284,12 @@ count = db.insert_batch('users', rows)
 db.commit()
 ```
 
-#### `update_batch(tablename: str, values: list[dict], update_columns: list[str] | str, where_columns: list[str], returning: str = None) -> int | list`
-Updates multiple rows in a batch.
-- `update_columns`: List of columns to update or `'*'` for all columns except the WHERE keys.
-- `where_columns`: List of columns used in the WHERE condition (e.g. `['id']`).
+#### `update_batch(tablename: str, values: list[dict], update_columns: list[str] | str, where_columns: list[str] | str, returning=None, check_changes: bool = False) -> int | list`
+Updates multiple rows in a batch (one `UPDATE` per mapping via `executemany`).
+- `update_columns`: List or comma-separated string of columns to update, or `'*'` for all columns of the first row except the WHERE keys.
+- `where_columns`: List or comma-separated string of columns used in the WHERE condition (e.g. `['id']`). They are compared with `=`, so a `None` key never matches a row.
+- `check_changes`: Only update rows where at least one value differs.
+- Returns the row count, or the fetched rows with `returning`. Raises `CaddixSessionError` if a column is missing from the first row.
 ```python
 updates = [
     {'id': 1, 'score': 100},
@@ -281,10 +299,11 @@ db.update_batch('users', updates, update_columns=['score'], where_columns=['id']
 db.commit()
 ```
 
-#### `upsert_batch(tablename: str, values: list[dict], conflict_columns: list[str], update_columns: list[str] | str = '*', returning: str = None) -> int | list`
+#### `upsert_batch(tablename: str, values: list[dict], conflict_columns=None, update_columns='*', returning=None, conflict_target=None, check_changes: bool = False) -> int | list`
 Inserts rows or updates existing rows upon key conflict (`INSERT ... ON CONFLICT (...) DO UPDATE SET ...`).
-- `conflict_columns`: List of unique/primary key columns defining the conflict target.
-- `update_columns`: Columns to update upon conflict or `'*'` for all other columns.
+- `conflict_columns`: List or comma-separated string of unique/primary key columns defining the conflict target. Required; `conflict_target` is accepted as an alias.
+- `update_columns`: Columns to update upon conflict, `'*'` for all non-conflict columns, or `None`/`''`/`[]` for `DO NOTHING`.
+- `check_changes`: Only update when at least one value differs from the existing row.
 ```python
 users = [
     {'id': 1, 'name': 'Updated Alice', 'email': 'alice@example.com'},
@@ -363,6 +382,7 @@ res = db.call_proc('calculate_stats', 5, 10, None, None)  # {'sum': 15, 'prod': 
 
 #### `exists(tablename: str, **kwargs) -> bool`
 Efficiently tests whether at least one row matches the given conditions.
+Returns `False` if the table does not exist. Inside an open transaction the check runs under a savepoint, so a missing table does not discard earlier uncommitted changes.
 ```python
 if db.exists('users', email='alice@example.com'):
     print("User already exists")
@@ -405,7 +425,16 @@ with caddix.DatabaseSession(cursor_factory=caddix.namedtuple_row) as db:
 
 ## 5. Exceptions
 
+Both classes live in `caddix.errors` and are exported as `caddix.CaddixError` and `caddix.CaddixSessionError`.
+
 - `CaddixError(orig: Exception, stm: str, params: dict, verbose: bool = False)`:
   Raised when an executed SQL statement encounters a database or driver error. When `verbose=True`, it includes the executed query string and parameter values; when `verbose=False` (default), only sanitized error details are formatted.
 - `CaddixSessionError`:
-  Raised for logical or operational errors in session usage (e.g. missing required keys in batch updates or invalid arguments).
+  Raised for logical or operational errors in session usage (e.g. registering a profile name twice with `Setup`, `delete()`/`update()` without filters and without `allow_all=True`, missing required keys in batch updates or invalid arguments).
+
+### Logging
+Caddix logs every statement sent through `execute()`, `executemany()` and `insert_batch()` at DEBUG level on the `caddix` logger. Parameters are included only when the profile uses `verbose=True`.
+```python
+import logging
+logging.getLogger('caddix').setLevel(logging.DEBUG)
+```

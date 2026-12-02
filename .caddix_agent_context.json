@@ -1,20 +1,24 @@
 {
   "project": "caddix",
-  "version": "1.1.0",
-  "description": "PostgreSQL helper library for Python (connection pooling, session management, query building, CRUD, batch, stored funcs)",
+  "version": "1.2.0",
+  "description": "PostgreSQL helper library for Python on psycopg 3 (named profiles, queue-based connection pool with TTL, rollback-by-default sessions, SQL-free SELECT/CRUD, batch operations, stored functions and procedures)",
   "guidelines_and_rules": {
     "no_pokemon_exceptions": "STRICTLY FORBIDDEN: Never catch broad exceptions ('except Exception:', 'except (psycopg.Error, Exception):', catch-them-all). Always catch explicit, narrow exception types (e.g. psycopg.Error, queue.Empty, queue.Full).",
-    "default_verbose": "verbose must default to False.",
-    "delete_safety": "delete() without where kwargs requires allow_all=True."
+    "default_verbose": "verbose must default to False. Parameters are only logged or put into error messages when verbose=True.",
+    "one_setup_per_name": "A profile name can be registered via Setup only once; a second Setup with the same name and direct item assignment (Setup()[name] = ...) raise CaddixSessionError.",
+    "destructive_safety": "update() and delete() without where kwargs require allow_all=True.",
+    "sql_building": "Build SQL only with psycopg.sql.Identifier and named placeholders; never format identifiers or values into strings.",
+    "row_factory_hygiene": "Methods that change cur.row_factory must restore it in a finally block.",
+    "documentation": "New public DatabaseSession methods must be documented in docs/USER_GUIDE.md, docs/API_REFERENCE.md and CHANGELOG.md."
   },
   "modules": {
     "caddix": {
       "__init__.py": "Exports: Setup (Configs), PGPool, DatabaseSession, CaddixError, CaddixSessionError, dict_row, tuple_row, scalar_row, class_row, namedtuple_row",
-      "config.py": "Configs / Setup: Thread-safe singleton registry for PG connection parameters (dbname, user, host, port, max_conns, options)",
-      "pool.py": "PGPool: Connection pool wrapper around psycopg_pool.ConnectionPool; handles checkouts, returns, connection health",
-      "base.py": "DatabaseSession: Core DB interface. Methods: query, select, select_one, select_many, insert, insert_batch, update, update_batch, upsert, upsert_batch, delete, exists, call_func, call_proc. Exceptions: CaddixError, CaddixSessionError",
-      "stores.py": "KeyValueStore / Store: Abstraction for simple key-value / document persistence on PostgreSQL tables",
-      "utils.py": "Query building helpers: identifier quoting, parameter sanitization, batch query construction"
+      "config.py": "Configs / Setup: read-only registry Configs.configs (MappingProxyType over private _configs, each profile read-only too) of named profiles (libpq key/value DSN via make_conninfo, ttl, max_connections = max idle connections, default_rowfactory, verbose, client_encoding)",
+      "pool.py": "PGPool: own pool on queue.Queue per profile (PGPool.queues), not psycopg_pool. one pool per registered profile, open connections are reused across sessions; TTL checked on acquisition",
+      "base.py": "DatabaseSession: execute/executemany, fetch*/execute_fetch*, select_all/one/many/scalar/list/dict, insert, update, delete, insert_batch (COPY), update_batch, upsert_batch, call_func/func_*, call_proc, exists, tabledesc. DEBUG logging on logger 'caddix'. Exceptions imported from errors.py",
+      "errors.py": "CaddixError, CaddixSessionError (also reachable as caddix.X and caddix.base.X)",
+      "utils.py": "psycopg.sql query builders for select, insert, update, delete, batch update/upsert, function and procedure calls; get_column_names"
     }
   },
   "tests": [
@@ -26,6 +30,7 @@
     "Tests/test_row_factories.py",
     "Tests/test_security_penetration.py",
     "Tests/test_provocation_edge_cases.py",
-    "Tests/test_stress_concurrency.py"
+    "Tests/test_stress_concurrency.py",
+    "Tests/test_stress.py (opt-in: CADDIX_STRESS=1)"
   ]
 }

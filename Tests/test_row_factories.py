@@ -2,6 +2,7 @@ import unittest
 from dataclasses import dataclass
 from typing import Optional
 import caddix
+from testhelpers import fresh_setup
 from caddix.base import DatabaseSession
 from psycopg.rows import dict_row, tuple_row, scalar_row, namedtuple_row, class_row
 
@@ -26,7 +27,7 @@ class TestRowFactories(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls):
-        caddix.Setup(
+        fresh_setup(
             name='rf_default',
             databasename='caddix',
             hostname='localhost',
@@ -94,7 +95,7 @@ class TestRowFactories(unittest.TestCase):
             self.assertEqual(row.name, 'Widget A')
 
     def test_global_setup_row_factory_configuration(self):
-        caddix.Setup(
+        fresh_setup(
             name='rf_global_tuple',
             databasename='caddix',
             hostname='localhost',

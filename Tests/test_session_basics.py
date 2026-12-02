@@ -1,5 +1,6 @@
 import unittest
 import caddix
+from testhelpers import fresh_setup
 from caddix.base import DatabaseSession, CaddixError, CaddixSessionError
 from caddix.utils import get_column_names
 
@@ -8,7 +9,7 @@ class TestSessionBasics(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls):
-        caddix.Setup(
+        fresh_setup(
             databasename='caddix',
             hostname='localhost',
             username='caddix',
@@ -158,6 +159,30 @@ class TestSessionBasics(unittest.TestCase):
             desc_rows = db.tabledesc('test_session_table', asdict=False)
             col_names = [r['name'] for r in desc_rows]
             self.assertIn('title', col_names)
+
+    def test_exists_missing_table_keeps_uncommitted_changes(self):
+        with DatabaseSession() as db:
+            db.insert('test_session_table', title='Uncommitted')
+            self.assertFalse(db.exists('non_existent_table_xyz'))
+            # The earlier insert survives the failed lookup and is still committable
+            self.assertTrue(db.exists('test_session_table', title='Uncommitted'))
+            db.commit()
+        with DatabaseSession() as db:
+            self.assertTrue(db.exists('test_session_table', title='Uncommitted'))
+
+    def test_debug_logging_hides_params_unless_verbose(self):
+        fresh_setup(databasename='caddix', hostname='localhost', username='caddix', password='caddix',
+                     name='log_quiet', verbose=False)
+        with self.assertLogs('caddix', level='DEBUG') as logs:
+            with DatabaseSession('log_quiet') as db:
+                db.select_one('test_session_table', title='secret-value')
+        self.assertTrue(any('SELECT' in line for line in logs.output))
+        self.assertFalse(any('secret-value' in line for line in logs.output))
+
+        with self.assertLogs('caddix', level='DEBUG') as logs:
+            with DatabaseSession() as db:
+                db.select_one('test_session_table', title='visible-value')
+        self.assertTrue(any('visible-value' in line for line in logs.output))
 
     def test_get_column_names_helper(self):
         with DatabaseSession() as db:

@@ -6,6 +6,7 @@ from psycopg import sql
 from psycopg.pq import TransactionStatus
 from psycopg.rows import dict_row, scalar_row, tuple_row
 from .config import Configs
+from .errors import CaddixError, CaddixSessionError
 from .pool import PGPool
 from .utils import (
     build_select_query,
@@ -21,44 +22,6 @@ from .utils import (
 )
 
 log = logging.getLogger('caddix')
-
-
-class CaddixError(Exception):
-    """Wrap a psycopg execution error; ``orig`` retains the original exception.
-
-    The message uses the server's primary diagnostic when available, otherwise
-    the original error text. With ``verbose=True``, it includes the statement,
-    parameters and original error instead; these may contain sensitive data.
-
-    :param orig: Original psycopg exception.
-    :param stm: Executed statement, or None.
-    :param params: Parameters supplied to the failing operation.
-    :param verbose: Include statement and parameters in the message.
-    """
-
-    def __init__(self, orig: Exception, stm: str | None, params: Any, verbose: bool = False):
-        self.orig = orig
-        if verbose:
-            msg = [
-                stm or '', str(params),
-                f'{orig.__class__.__name__}: {orig}'
-            ]
-        else:
-            diag = getattr(orig, 'diag', None)
-            primary_msg = getattr(diag, 'message_primary', None) if diag else None
-            if primary_msg:
-                msg = [f'{orig.__class__.__name__}: {primary_msg}']
-            elif str(orig):
-                msg = [f'{orig.__class__.__name__}: {orig}']
-            else:
-                msg = [f'{orig.__class__.__name__}']
-        super().__init__('\n'.join(msg))
-
-
-class CaddixSessionError(Exception):
-    """Report an invalid session configuration or API argument."""
-
-    pass
 
 
 class DatabaseSession:
@@ -154,6 +117,7 @@ class DatabaseSession:
         """
         self.last_query = str(query)
         clean_kwargs = self.__kwargs__(kwargs)
+        self._log_query(args if args else clean_kwargs)
         try:
             if args:
                 params = args[0] if len(args) == 1 and isinstance(args[0], (tuple, list, dict)) else args
@@ -176,10 +140,20 @@ class DatabaseSession:
         """
         self.last_query = str(query)
         verbose = self.cnf.get('verbose', False)
+        self._log_query(values)
         try:
             self.cur.executemany(query, values)
         except psycopg.Error as e:
             raise CaddixError(e, self.last_query, values, verbose=verbose) from None
+
+    def _log_query(self, params):
+        """Log ``last_query`` at DEBUG level; parameters only when ``verbose`` is set."""
+        if not log.isEnabledFor(logging.DEBUG):
+            return
+        if self.cnf.get('verbose', False):
+            log.debug('SQL: %s | params: %r', self.last_query, params)
+        else:
+            log.debug('SQL: %s', self.last_query)
 
     # ===== fetch from cursor after executing =====
 
@@ -351,15 +325,19 @@ class DatabaseSession:
             return self.fetchone()
         return None
 
-    def update(self, tablename: str, values: dict[str, Any] | None = None, returning=None, check_changes: bool = False, **kwargs):
+    def update(self, tablename: str, values: dict[str, Any] | None = None, returning=None, check_changes: bool = False,
+               allow_all: bool = False, **kwargs):
         """Update rows using ``values`` and keyword equality filters.
 
-        None filter values mean IS NULL; without filters all rows may be
-        updated. With ``check_changes``, only rows distinct from at least one
-        supplied value are updated. ``returning`` selects returned columns.
+        None filter values mean IS NULL. Updating without filters requires
+        ``allow_all=True``. With ``check_changes``, only rows distinct from at
+        least one supplied value are updated. ``returning`` selects returned
+        columns.
 
+        :param allow_all: Permit updating every row when no filters are given.
         :returns: Returned rows when requested, otherwise None; if ``values``
             is empty, no query runs and [] or 0 is returned respectively.
+        :raises CaddixSessionError: If no filters are given and allow_all is false.
         :raises CaddixError: If execution fails. No commit is performed.
         """
         kwargs = self.__kwargs__(kwargs)
@@ -369,6 +347,11 @@ class DatabaseSession:
         )
         if not has_set:
             return [] if returning else 0
+        if not kwargs and not allow_all:
+            raise CaddixSessionError(
+                f"Updating all rows in '{tablename}' without WHERE conditions is disabled by default. "
+                f"Pass allow_all=True to confirm a full table update."
+            )
 
         self.execute(query, **safe_params)
         if returning:
@@ -422,6 +405,8 @@ class DatabaseSession:
                 cols=sql.SQL(", ").join(map(sql.Identifier, columns))
             )
 
+            if log.isEnabledFor(logging.DEBUG):
+                log.debug('COPY: %s (%d rows)', sql_copy.as_string(self.con), len(clean_values))
             try:
                 with self.cur.copy(sql_copy) as copy:
                     for row in clean_values:
@@ -617,22 +602,37 @@ class DatabaseSession:
     def exists(self, tablename: str, **kwargs) -> bool:
         """Return whether a row matches the ``select_all`` equality filters.
 
-        An undefined table returns False and attempts to roll back any active
-        transaction, potentially discarding unrelated uncommitted changes.
-        Other execution errors propagate as ``CaddixError``.
+        An undefined table returns False. Inside an open transaction the check
+        runs under a savepoint, so a missing table does not discard earlier
+        uncommitted changes. Other execution errors propagate as ``CaddixError``.
         """
+        in_txn = self.con.info.transaction_status == TransactionStatus.INTRANS
+        if in_txn:
+            self._savepoint_command("SAVEPOINT caddix_exists")
         try:
             self._execute_select(tablename, ('*',), **kwargs)
-            return self.fetchone() is not None
+            found = self.fetchone() is not None
         except CaddixError as e:
             if isinstance(getattr(e, 'orig', None), psycopg.errors.UndefinedTable):
                 try:
-                    if not self.con.closed and self.con.info.transaction_status != TransactionStatus.IDLE:
+                    if in_txn:
+                        self.con.execute("ROLLBACK TO SAVEPOINT caddix_exists")
+                        self.con.execute("RELEASE SAVEPOINT caddix_exists")
+                    elif not self.con.closed and self.con.info.transaction_status != TransactionStatus.IDLE:
                         self.con.rollback()
                 except psycopg.Error:
                     pass
                 return False
             raise
+        if in_txn:
+            self._savepoint_command("RELEASE SAVEPOINT caddix_exists")
+        return found
+
+    def _savepoint_command(self, command: str):
+        try:
+            self.con.execute(command)
+        except psycopg.Error as e:
+            raise CaddixError(e, command, None, verbose=self.cnf.get('verbose', False)) from None
 
     def tabledesc(self, tablename, asdict=False):
         """Read PostgreSQL catalog metadata for an ordinary table's columns.

@@ -2,6 +2,7 @@ import time
 import threading
 import unittest
 import caddix
+from testhelpers import fresh_setup
 from caddix.base import DatabaseSession
 
 
@@ -9,7 +10,7 @@ class TestStressAndConcurrency(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls):
-        caddix.Setup(
+        fresh_setup(
             name='stress_pool',
             databasename='caddix',
             hostname='localhost',
