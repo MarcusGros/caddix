@@ -68,8 +68,9 @@ graph TD
 1. `with caddix.DatabaseSession(configname='default') as db:`
 2. `DatabaseSession.__init__` acquires a connection from `PGPool(configname)`.
 3. `PGPool` checks the corresponding `queue.Queue`:
-   - If a connection is available and valid (`expire >= time.time()`), it is checked out for reuse.
-   - If the queue is empty or the connection has expired, a new connection is established via `psycopg.connect(dsn)` with `expire = time.time() + ttl`.
+   - Idle candidates are taken from the queue one by one. A candidate is closed and skipped if it is closed or broken, expired (`expire < time.time()`, an absolute age set when it was opened), cannot be rolled back to idle, or, with `pre_ping=True`, fails `SELECT 1`.
+   - The first candidate that passes is checked out for reuse.
+   - If the queue runs empty, a new connection is established via `psycopg.connect(dsn)` with `expire = time.time() + ttl`. The pool never waits.
 4. A cursor is initialized with the configured `row_factory` (e.g., `dict_row`, `tuple_row`, `namedtuple_row`).
 5. Within the context block, the application executes queries, CRUD operations, or function calls.
 6. **Transaction Completion**:
@@ -79,7 +80,7 @@ graph TD
 
 ### 3.3 Query Security & Parameter Sanitization
 1. Python reserved keywords (e.g., `from`, `class`, `type`) can be passed with a leading underscore (e.g., `_from='user@example.com'`).
-2. `DatabaseSession.__kwargs__` strips the leading underscore, producing the proper column name `from`.
+2. `DatabaseSession.__kwargs__` strips the leading underscore, producing the proper column name `from`. This applies only to keyword arguments; `values=`, `where=` and batch row dicts are used verbatim, so real columns such as `_intern` can be addressed.
 3. `build_select_query` wraps table and column names in `psycopg.sql.Identifier` and uses numbered placeholders (`%(w0)s`, `%(w1)s`) for values, guaranteeing protection against SQL injection.
 
 ---

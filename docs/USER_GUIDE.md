@@ -15,6 +15,9 @@ This guide provides a comprehensive, practical walkthrough of **Caddix**, coveri
    - [Context Manager & Rollback-by-Default](#context-manager--rollback-by-default)
    - [Committing Transactions](#committing-transactions)
    - [Explicit / Non-Context Usage](#explicit--non-context-usage)
+   - [Transaction Lifetime](#transaction-lifetime)
+   - [Isolation Level and Session Settings](#isolation-level-and-session-settings)
+   - [Threading](#threading)
 4. [Executing Raw SQL Queries](#4-executing-raw-sql-queries)
    - [Parameterized Execution (`execute`, `executemany`)](#parameterized-execution-execute-executemany)
    - [Cursor Fetch Methods](#cursor-fetch-methods)
@@ -47,6 +50,10 @@ This guide provides a comprehensive, practical walkthrough of **Caddix**, coveri
     - [Check Existence (`exists`)](#check-existence-exists)
     - [Inspect Table Structure (`tabledesc`)](#inspect-table-structure-tabledesc)
 11. [Error Handling & Debugging](#11-error-handling--debugging)
+    - [Concurrency Errors (Deadlocks, Serialization, Timeouts)](#concurrency-errors-deadlocks-serialization-timeouts)
+    - [Windows Notes](#windows-notes)
+    - [Logging SQL Statements](#logging-sql-statements)
+    - [Session Validation Errors (`CaddixSessionError`)](#session-validation-errors-caddixsessionerror)
 12. [Complete Real-World Example](#12-complete-real-world-example)
 13. [Related Documentation](#13-related-documentation)
 
@@ -69,8 +76,8 @@ caddix.Setup(
     port=5432,
     connect_timeout=10,
     application_name='my_service',
-    ttl=30,               # Reconnect after 30 seconds of inactivity
-    max_connections=15,   # Pool queue capacity
+    ttl=30,               # Max. age of a pooled connection (from opening), checked on reuse
+    max_connections=15,   # Max. idle connections kept in the pool (no limit on active ones)
     verbose=False         # Set to True for detailed query/param debug messages
 )
 ```
@@ -112,17 +119,21 @@ with caddix.DatabaseSession(configname='analytics') as db:
 | Parameter | Type | Default | Description |
 |---|---|---|---|
 | `databasename` | `str` | *(required)* | Name of the PostgreSQL database. |
-| `username` | `str` | *(required)* | Database user for authentication. |
-| `password` | `str` | *(required)* | Database password for authentication. |
-| `hostname` | `str` | *(required)* | Hostname or IP address of the database server. |
+| `username` | `str` | `None` | Database user; `None` uses libpq's default (e.g. `PGUSER` or the OS user). |
+| `password` | `str` | `None` | Database password; `None` uses libpq's default (e.g. `PGPASSWORD`, `.pgpass`). |
+| `hostname` | `str` | `None` | Hostname or IP address of the database server; `None` uses libpq's default (local socket). |
 | `port` | `int` | `5432` | Port number of the PostgreSQL server. |
 | `name` | `str` | `'default'` | Unique identifier for this configuration setup. |
 | `connect_timeout` | `int` | `10` | Timeout in seconds when connecting to PostgreSQL. |
 | `application_name` | `str` | `'python'` | Application name displayed in `pg_stat_activity` and logs. |
-| `ttl` | `int` | `10` | Time-to-Live (in seconds) for pooled connections before refresh. |
-| `max_connections` | `int` | `10` | Maximum number of idle connections retained in the pool; it does not limit simultaneous connections. |
+| `ttl` | `int` | `10` | Maximum age in seconds of a pooled connection, counted from when it was opened. It is not an idle timeout and is not reset when the connection returns to the pool. It is checked only when a connection is taken from the pool (see [§2](#2-connection-pool-caddixpgpool)). |
+| `max_connections` | `int` | `10` | Maximum number of idle connections kept in the pool. It does not limit simultaneous connections. A connection returned while the pool already holds this many idle connections is closed. |
 | `verbose` | `bool` | `False` | Include full SQL statement and parameters in exception messages (disabled by default; intended for developer debugging). |
 | `default_rowfactory` | `callable` | `dict_row` | Default cursor row factory (`dict_row`, `tuple_row`, etc.). |
+| `cursor_factory` | `callable` | `None` | If set, overrides `default_rowfactory`. |
+| `client_encoding` | `str` | `None` | PostgreSQL client encoding passed to libpq (see [§11](#11-error-handling--debugging)). |
+| `options` | `str` | `None` | libpq `options` string with server settings for every connection of this profile, e.g. `'-c statement_timeout=5000 -c lock_timeout=2000'`. |
+| `pre_ping` | `bool` | `False` | Test each pooled connection with `SELECT 1` before handing it out and replace it if the server has closed it (see [§2](#2-connection-pool-caddixpgpool)). |
 
 ---
 
@@ -130,8 +141,18 @@ with caddix.DatabaseSession(configname='analytics') as db:
 
 Caddix manages connections via a thread-safe `queue.Queue` backed pool.
 
-- **Automatic Lifecycle**: `DatabaseSession` automatically borrows a connection from the pool on enter and returns it on exit.
-- **TTL Expiration**: If a borrowed connection has exceeded its TTL timestamp, it is cleanly closed and a fresh connection is established.
+- **Automatic Lifecycle**: `DatabaseSession` borrows a connection from the pool when it is created and returns it on exit. Already open connections are reused, which avoids the cost of connecting for every session.
+- **Never Waits**: If no idle connection is available, a new one is opened immediately. The pool does not limit or queue active sessions; the limit is the server's `max_connections`.
+- **Checks on Acquisition**: Each idle candidate taken from the pool is checked in this order, and skipped (and closed) if a check fails:
+  1. The connection is closed or marked broken by psycopg.
+  2. It is older than `ttl` seconds.
+  3. It is not idle and cannot be rolled back.
+  4. With `pre_ping=True` only: `SELECT 1` fails.
+
+  If no candidate passes, a new connection is opened. There is no background thread; nothing is checked while connections sit idle.
+- **TTL Semantics**: `ttl` is the maximum age of a connection, counted from when it was opened. It is not an idle timeout and is not reset when the connection returns to the pool. A session that takes a connection just before it expires keeps it until the session ends.
+- **Returning Connections**: On exit the session rolls back and returns the connection. If the pool already holds `max_connections` idle connections, the returned one is closed instead. Closed or broken connections are not returned.
+- **Connections Closed by the Server**: If the server ends an idle connection (restart, `pg_terminate_backend`, `idle_session_timeout`, a firewall or NAT timeout), psycopg only notices on the next query. Without `pre_ping`, the first query of the next session using that connection fails with a `CaddixError`; the broken connection is then discarded and later sessions work again. With `pre_ping=True` the dead connection is detected and replaced before the session gets it, at the cost of one extra round trip per session. A `ttl` shorter than the server's or network's idle timeout reduces, but does not remove, the risk.
 - **Standalone Connection**: You can obtain a direct, unmanaged `psycopg.Connection` using `single_connect()` if needed:
   ```python
   with caddix.PGPool(configname='default') as pool:
@@ -187,8 +208,48 @@ try:
     users = db.select_all('users', active=True)
     db.commit()
 finally:
-    db.con.rollback()
+    db.close()   # rolls back anything uncommitted and returns the connection to the pool
 ```
+
+### Transaction Lifetime
+
+Caddix uses psycopg's default, non-autocommit mode:
+
+- The first statement in a session starts a transaction. All further statements run in that transaction until `db.commit()` or `db.rollback()`.
+- After `commit()` or `rollback()`, the session stays usable; the next statement starts a new transaction.
+- If a statement fails, PostgreSQL aborts the transaction. Further statements raise `InFailedSqlTransaction` until you call `db.rollback()`.
+- Leaving the `with` block rolls back whatever is not committed.
+
+### Isolation Level and Session Settings
+
+Caddix uses the server default isolation level (normally `READ COMMITTED`) unless you change it. Because connections are reused, settings that outlive a transaction would leak into later sessions of the same profile. Use one of these patterns:
+
+- **Per profile** (applies to every connection of the profile), via `options`:
+  ```python
+  caddix.Setup(
+      name='billing',
+      databasename='billing',
+      options='-c default_transaction_isolation=serializable -c lock_timeout=2000 -c statement_timeout=30000',
+  )
+  ```
+- **Per transaction** (reset automatically at commit or rollback):
+  ```python
+  with caddix.DatabaseSession() as db:
+      db.execute("SET TRANSACTION ISOLATION LEVEL SERIALIZABLE")  # must be the first statement
+      db.execute("SET LOCAL lock_timeout = '2s'")
+      ...
+      db.commit()
+  ```
+
+Avoid plain `SET ...` and `db.con.isolation_level = ...` in pooled sessions, because they stay active on the connection after it returns to the pool.
+
+How deadlocks, serialization failures and timeouts surface is shown in [Concurrency Errors](#concurrency-errors-deadlocks-serialization-timeouts).
+
+### Threading
+
+- The pool is thread-safe; any number of threads can open their own sessions at the same time.
+- A `DatabaseSession` has no thread affinity or thread-local state. Using one session **sequentially** from different threads is supported, for example an asyncio application that runs each blocking call via `anyio.to_thread.run_sync` or `asyncio.to_thread`. Uncommitted changes stay visible to the following calls because it is the same connection and transaction.
+- Using one session **concurrently** from several threads is not supported. All calls share one cursor and `last_query`, so results and errors of different threads would mix. Open one session per thread or task instead.
 
 ---
 
@@ -327,6 +388,19 @@ with caddix.DatabaseSession() as db:
     # '_type' is automatically mapped to column 'type'
     messages = db.select_all('messages', _from='support@example.com', _type='urgent')
 ```
+
+Exactly one leading underscore is removed from keyword arguments. **Dictionaries are always used verbatim.** To address a column whose real name starts with an underscore (for example `_intern`), pass it in a dict: `where=` for filters (all `select_*` methods, `exists`, `update`, `delete`), `values=` for `insert` and `update`, and the row dicts of the batch methods:
+
+```python
+with caddix.DatabaseSession() as db:
+    db.insert('contracts', values={'_intern': 'x'}, title='Contract A')  # dict + keywords can be combined
+    row = db.select_one('contracts', where={'_intern': 'x'})
+    db.update('contracts', values={'_intern': 'y'}, where={'_intern': 'x'})
+    db.delete('contracts', where={'_intern': 'y'})
+    db.commit()
+```
+
+Giving the same column both in a dict and as a keyword raises `CaddixSessionError`.
 
 ### NULL Value Handling
 
@@ -723,6 +797,43 @@ except caddix.CaddixError as e:
     print("Original Exception:", e.orig)
     print("Full Debug Message:\n", e)
 ```
+
+### Concurrency Errors (Deadlocks, Serialization, Timeouts)
+
+Deadlocks, serialization failures, lock timeouts and statement timeouts are raised as `CaddixError`. The psycopg exception is available as `e.orig`, its SQLSTATE as `e.orig.sqlstate`:
+
+| SQLSTATE | psycopg class (`e.orig`) | Cause |
+|---|---|---|
+| `40P01` | `psycopg.errors.DeadlockDetected` | Deadlock between transactions |
+| `40001` | `psycopg.errors.SerializationFailure` | Conflict under `REPEATABLE READ` / `SERIALIZABLE` |
+| `55P03` | `psycopg.errors.LockNotAvailable` | `lock_timeout` exceeded or `NOWAIT` lock not available |
+| `57014` | `psycopg.errors.QueryCanceled` | `statement_timeout` exceeded |
+
+The transaction is aborted afterwards. Roll back, then retry the whole transaction:
+
+```python
+import caddix
+
+RETRYABLE = {'40P01', '40001'}
+
+def transfer(amount, src, dst, attempts=3):
+    with caddix.DatabaseSession() as db:
+        for attempt in range(attempts):
+            try:
+                db.execute("UPDATE accounts SET balance = balance - %s WHERE id = %s", amount, src)
+                db.execute("UPDATE accounts SET balance = balance + %s WHERE id = %s", amount, dst)
+                db.commit()
+                return
+            except caddix.CaddixError as e:
+                db.rollback()
+                if e.orig.sqlstate not in RETRYABLE or attempt == attempts - 1:
+                    raise
+```
+
+### Windows Notes
+
+- **`localhost` can double the connect timeout.** `localhost` resolves to `::1` and `127.0.0.1`, and libpq tries both. Windows also does not fail fast on a closed port. If the server is unreachable, a connection attempt can take twice `connect_timeout`. Use `hostname='127.0.0.1'` for local servers if this matters.
+- **Console encoding.** Data is transferred correctly, but printing non-ASCII results to a redirected or piped console may use a legacy code page (e.g. cp1252) and garble the output. Set `PYTHONUTF8=1` or run `python -X utf8`.
 
 ### Logging SQL Statements
 

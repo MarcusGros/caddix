@@ -29,10 +29,10 @@ Class used to register and store PostgreSQL connection profiles.
 
 ```python
 caddix.Setup(
-    databasename: str,
-    username: str,
-    password: str,
-    hostname: str,
+    databasename: str = None,
+    username: str = None,
+    password: str = None,
+    hostname: str = None,
     port: int = 5432,
     name: str = 'default',
     connect_timeout: int = 10,
@@ -42,24 +42,29 @@ caddix.Setup(
     max_connections: int = 10,
     default_rowfactory: callable = dict_row,
     cursor_factory: callable = None,
-    client_encoding: str = None
+    client_encoding: str = None,
+    options: str = None,
+    pre_ping: bool = False
 )
 ```
 
 ### Parameters:
-- `databasename` *(str, required)*: Name of the PostgreSQL database.
-- `username` *(str, required)*: Username for authentication.
-- `password` *(str, required)*: Password for authentication.
-- `hostname` *(str, required)*: Hostname or IP address of the database server.
+- `databasename` *(str)*: Name of the PostgreSQL database. Without it, nothing is registered.
+- `username` *(str, optional)*: Username; `None` uses libpq's default.
+- `password` *(str, optional)*: Password; `None` uses libpq's default (`PGPASSWORD`, `.pgpass`).
+- `hostname` *(str, optional)*: Hostname or IP address of the database server; `None` uses libpq's default.
 - `port` *(int, optional)*: Port number of the PostgreSQL server. Default: `5432`.
 - `name` *(str, optional)*: Unique identifier for this configuration profile. Default: `'default'`.
 - `connect_timeout` *(int, optional)*: Connection timeout in seconds. Default: `10`.
 - `verbose` *(bool, optional)*: When `True`, detailed SQL statements and parameters are included in error messages (intended for development/debugging). Default: `False`.
 - `application_name` *(str, optional)*: Application name reported to PostgreSQL logs and `pg_stat_activity`. Default: `'python'`.
-- `ttl` *(int, optional)*: Time-to-Live for pooled connections in seconds. Expired connections are automatically reconnected. Default: `10`.
-- `max_connections` *(int, optional)*: Maximum number of idle connections retained in the pool, not a limit on simultaneous connections. Default: `10`.
+- `ttl` *(int, optional)*: Maximum age of a pooled connection in seconds, counted from when it was opened. Not an idle timeout and not reset on return. Checked only when a connection is taken from the pool; expired connections are closed and replaced. Default: `10`.
+- `max_connections` *(int, optional)*: Maximum number of idle connections retained in the pool, not a limit on simultaneous connections. A connection returned while this many are idle is closed. Default: `10`.
 - `default_rowfactory` *(callable, optional)*: Default row factory for cursors (e.g. `dict_row`, `tuple_row`). Default: `dict_row`.
 - `client_encoding` *(str, optional)*: PostgreSQL client encoding passed to libpq. When set, Psycopg also uses it to decode connection errors; it affects successful sessions too. Default: unset.
+- `cursor_factory` *(callable, optional)*: Overrides `default_rowfactory` if set.
+- `options` *(str, optional)*: libpq `options` string with server settings applied to every connection of the profile, e.g. `'-c statement_timeout=5000 -c lock_timeout=2000 -c default_transaction_isolation=serializable'`. Default: unset.
+- `pre_ping` *(bool, optional)*: Test each pooled connection with `SELECT 1` before handing it out; a connection closed by the server is replaced. One extra round trip per session. Default: `False`.
 
 ### Registration rules:
 - Each `name` can be registered only once. A second `Setup` call with an existing name raises `CaddixSessionError`, even with identical settings, because each profile owns exactly one connection pool.
@@ -78,6 +83,8 @@ pool = caddix.PGPool(configname='default')
 ```
 
 ### Attributes & Methods:
+On creation, a `PGPool` takes an idle connection from the profile's queue. Candidates that are closed or broken, older than `ttl`, cannot be rolled back to idle, or (with `pre_ping=True`) fail `SELECT 1` are closed and skipped. If none is usable, a new connection is opened; the pool never waits.
+
 - `configname`: Name of the configuration profile in use.
 - `con`: The active `psycopg.Connection` instance.
 - `expire`: Timestamp (`time.time()`) when the connection expires.
@@ -183,39 +190,42 @@ id_to_name = db.execute_fetchdict("SELECT id, name FROM users")
 
 Automatically builds and executes secure SELECT queries using `psycopg.sql.Identifier`.
 
+All `select_*` methods accept `where: dict = None` in addition to keyword filters. `where` is used verbatim (no underscore stripping), so it can address columns such as `_intern`; a column given in both raises `CaddixSessionError`.
+
 > ℹ️ **Design & Query Scope**: The `select_*` helper methods are intentionally optimized for straightforward equality checks (`key=value`) and `IS NULL` tests (`key=None`). For advanced queries requiring comparisons (`>`, `<`, `>=`, `<=`, `!=`), set inclusion (`IN`), pattern matching (`LIKE`, `ILIKE`), boolean `OR` logic, explicit `ORDER BY`, or pagination (`LIMIT`/`OFFSET`), use the parameterized [Combined Execute & Fetch Methods](#combined-execute--fetch-methods) (e.g. `db.execute_fetchall(...)`). More expressive query builder capabilities may be considered in future releases without fixed timelines.
 
-#### `select_all(tablename, columns=['*'], **kwargs)`
+#### `select_all(tablename, columns=['*'], where=None, **kwargs)`
 Returns all rows matching the WHERE conditions.
 ```python
 users = db.select_all('users', columns=['id', 'name'], active=True)
 ```
 
-#### `select_one(tablename, columns=['*'], **kwargs)`
+#### `select_one(tablename, columns=['*'], where=None, **kwargs)`
 Returns the first matching row or `None`.
 ```python
 user = db.select_one('users', id=1)
+row = db.select_one('contracts', where={'_intern': 'x'})
 ```
 
-#### `select_many(tablename, size, columns=['*'], **kwargs)`
+#### `select_many(tablename, size, columns=['*'], where=None, **kwargs)`
 Returns up to `size` matching rows.
 ```python
 top_users = db.select_many('users', 5, active=True)
 ```
 
-#### `select_scalar(tablename, column, **kwargs)`
+#### `select_scalar(tablename, column, where=None, **kwargs)`
 Returns a single scalar value of the specified column for one matching row.
 ```python
 email = db.select_scalar('users', 'email', id=1)
 ```
 
-#### `select_list(tablename, column, **kwargs)`
+#### `select_list(tablename, column, where=None, **kwargs)`
 Returns all values of the specified column across matching rows as a list.
 ```python
 emails = db.select_list('users', 'email', active=True)
 ```
 
-#### `select_dict(tablename, column_key, column_value, **kwargs)`
+#### `select_dict(tablename, column_key, column_value, where=None, **kwargs)`
 Returns a dictionary mapping `column_key` to `column_value`.
 ```python
 user_map = db.select_dict('users', 'id', 'email')
@@ -225,20 +235,22 @@ user_map = db.select_dict('users', 'id', 'email')
 
 ### CRUD Methods (Insert, Update, Delete)
 
-#### `insert(tablename: str, returning: str = None, **kwargs)`
+#### `insert(tablename: str, returning=None, values: dict = None, **kwargs)`
 Inserts a single row.
 - `returning`: Optional column expression for `RETURNING` (e.g. `'id'` or `'*'`).
+- `values`: Column values used verbatim (no underscore stripping); combined with `**kwargs`. A column in both raises `CaddixSessionError`.
 - Returns the inserted row if `returning` is provided, otherwise `None`.
 ```python
 new_id = db.insert('users', returning='id', name='Alice', email='alice@example.com')
 db.commit()
 ```
 
-#### `update(tablename: str, values: dict = None, returning=None, check_changes: bool = False, allow_all: bool = False, **kwargs)`
+#### `update(tablename: str, values: dict = None, returning=None, check_changes: bool = False, allow_all: bool = False, where: dict = None, **kwargs)`
 Updates rows matching the WHERE conditions in `**kwargs` (`None` means `IS NULL`).
-- `values`: Dictionary of columns and new values to update. If empty, no query runs and `[]` (with `returning`) or `0` is returned.
+- `values`: Dictionary of columns and new values to update, used verbatim. If empty, no query runs and `[]` (with `returning`) or `0` is returned.
 - `returning`: Optional column names or `'*'` for `RETURNING`.
 - `check_changes`: Only update rows where at least one supplied value differs (`IS DISTINCT FROM`).
+- `where`: Equality filters used verbatim; combined with `**kwargs`.
 - `allow_all`: Safety flag. Must be `True` to update every row when no WHERE conditions are given. Otherwise `CaddixSessionError` is raised.
 - Returns list of updated rows if `returning` is provided, otherwise `None`.
 ```python
@@ -249,8 +261,8 @@ db.update('users', values={'newsletter': False}, allow_all=True)
 db.commit()
 ```
 
-#### `delete(tablename: str, returning: str = None, allow_all: bool = False, **kwargs)`
-Deletes rows matching the WHERE conditions in `**kwargs`.
+#### `delete(tablename: str, returning=None, allow_all: bool = False, where: dict = None, **kwargs)`
+Deletes rows matching the WHERE conditions in `where` and `**kwargs`.
 - `returning`: Optional `RETURNING` expression.
 - `allow_all`: Safety flag. Must be set to `True` to intentionally delete all rows when no WHERE conditions (`**kwargs`) are provided. Raises `CaddixSessionError` if omitted when deleting without conditions.
 - Returns list of deleted rows if `returning` is provided, otherwise `None`.
@@ -268,7 +280,7 @@ db.commit()
 
 ### Batch & Bulk Ingestion Methods
 
-High-performance bulk operations for large datasets.
+High-performance bulk operations for large datasets. Row dicts are used verbatim; keys are never stripped of underscores.
 
 #### `insert_batch(tablename: str, values: list[dict], returning: str = None) -> int | list`
 Inserts multiple rows in a batch.
@@ -380,7 +392,7 @@ res = db.call_proc('calculate_stats', 5, 10, None, None)  # {'sum': 15, 'prod': 
 
 ### Introspection & Utility Methods
 
-#### `exists(tablename: str, **kwargs) -> bool`
+#### `exists(tablename: str, where: dict = None, **kwargs) -> bool`
 Efficiently tests whether at least one row matches the given conditions.
 Returns `False` if the table does not exist. Inside an open transaction the check runs under a savepoint, so a missing table does not discard earlier uncommitted changes.
 ```python
@@ -401,7 +413,7 @@ print(desc['id']['primarykey'])     # True
 ```
 
 #### `DatabaseSession.__kwargs__(kwargs: dict) -> dict`
-Static helper method: Strips leading underscores from parameter keys, allowing Python reserved keywords to be used safely as SQL column names (e.g. `_from` -> `from`, `_class` -> `class`).
+Static helper method: Strips exactly one leading underscore from keyword argument names, allowing Python reserved keywords to be used as SQL column names (e.g. `_from` -> `from`, `_class` -> `class`). Names starting with `__` are unchanged. It is applied only to keyword arguments, never to `values=`, `where=` or batch row dicts.
 
 ---
 

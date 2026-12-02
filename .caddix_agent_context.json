@@ -6,6 +6,7 @@
     "no_pokemon_exceptions": "STRICTLY FORBIDDEN: Never catch broad exceptions ('except Exception:', 'except (psycopg.Error, Exception):', catch-them-all). Always catch explicit, narrow exception types (e.g. psycopg.Error, queue.Empty, queue.Full).",
     "default_verbose": "verbose must default to False. Parameters are only logged or put into error messages when verbose=True.",
     "one_setup_per_name": "A profile name can be registered via Setup only once; a second Setup with the same name and direct item assignment (Setup()[name] = ...) raise CaddixSessionError.",
+    "underscore_rule": "Only keyword arguments lose one leading underscore; dicts (values=, where=, batch rows) are used verbatim.",
     "destructive_safety": "update() and delete() without where kwargs require allow_all=True.",
     "sql_building": "Build SQL only with psycopg.sql.Identifier and named placeholders; never format identifiers or values into strings.",
     "row_factory_hygiene": "Methods that change cur.row_factory must restore it in a finally block.",
@@ -15,7 +16,7 @@
     "caddix": {
       "__init__.py": "Exports: Setup (Configs), PGPool, DatabaseSession, CaddixError, CaddixSessionError, dict_row, tuple_row, scalar_row, class_row, namedtuple_row",
       "config.py": "Configs / Setup: read-only registry Configs.configs (MappingProxyType over private _configs, each profile read-only too) of named profiles (libpq key/value DSN via make_conninfo, ttl, max_connections = max idle connections, default_rowfactory, verbose, client_encoding)",
-      "pool.py": "PGPool: own pool on queue.Queue per profile (PGPool.queues), not psycopg_pool. one pool per registered profile, open connections are reused across sessions; TTL checked on acquisition",
+      "pool.py": "PGPool: own pool on queue.Queue per profile (PGPool.queues), not psycopg_pool. one pool per registered profile, open connections are reused across sessions; on acquisition skips closed/broken/expired (ttl = max age)/non-resettable connections, optional pre_ping SELECT 1",
       "base.py": "DatabaseSession: execute/executemany, fetch*/execute_fetch*, select_all/one/many/scalar/list/dict, insert, update, delete, insert_batch (COPY), update_batch, upsert_batch, call_func/func_*, call_proc, exists, tabledesc. DEBUG logging on logger 'caddix'. Exceptions imported from errors.py",
       "errors.py": "CaddixError, CaddixSessionError (also reachable as caddix.X and caddix.base.X)",
       "utils.py": "psycopg.sql query builders for select, insert, update, delete, batch update/upsert, function and procedure calls; get_column_names"

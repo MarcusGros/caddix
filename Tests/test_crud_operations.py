@@ -224,6 +224,46 @@ class TestCRUDOperations(unittest.TestCase):
             self.assertEqual(updated['from'], 'Cologne')
             self.assertEqual(updated['order'], 100)
 
+    def test_leading_underscore_columns_via_dicts(self):
+        with DatabaseSession() as db:
+            db.execute('DROP TABLE IF EXISTS test_underscore_table')
+            db.execute('CREATE TABLE test_underscore_table (id serial primary key, "_intern" text, "intern" text)')
+
+            # values= and where= are used verbatim; keywords still strip one underscore
+            row = db.insert('test_underscore_table', returning='*', values={'_intern': 'raw'}, _intern='kw')
+            self.assertEqual((row['_intern'], row['intern']), ('raw', 'kw'))
+
+            self.assertEqual(db.select_one('test_underscore_table', where={'_intern': 'raw'})['id'], row['id'])
+            self.assertEqual(db.select_scalar('test_underscore_table', '_intern', intern='kw'), 'raw')
+            self.assertTrue(db.exists('test_underscore_table', where={'_intern': 'raw'}))
+            self.assertEqual(db.select_list('test_underscore_table', '_intern', where={'_intern': 'raw'}), ['raw'])
+
+            updated = db.update('test_underscore_table', values={'_intern': 'new'}, where={'_intern': 'raw'},
+                                returning='_intern')
+            self.assertEqual(updated, [{'_intern': 'new'}])
+
+            # Batch rows are verbatim too
+            self.assertEqual(db.insert_batch('test_underscore_table', [{'_intern': 'b1'}, {'_intern': 'b2'}]), 2)
+            db.update_batch('test_underscore_table', [{'_intern': 'b1', 'intern': 'x'}],
+                            update_columns=['intern'], where_columns=['_intern'])
+            self.assertEqual(db.select_scalar('test_underscore_table', 'intern', where={'_intern': 'b1'}), 'x')
+
+            deleted = db.delete('test_underscore_table', where={'_intern': 'b2'}, returning='_intern')
+            self.assertEqual(deleted, [{'_intern': 'b2'}])
+
+            # The same column in both forms is rejected
+            with self.assertRaises(caddix.CaddixSessionError):
+                db.select_all('test_underscore_table', where={'intern': 'a'}, _intern='b')
+            with self.assertRaises(caddix.CaddixSessionError):
+                db.insert('test_underscore_table', values={'intern': 'a'}, intern='b')
+
+            # where= counts as a filter for the allow_all guard
+            self.assertIsNone(db.delete('test_underscore_table', where={'_intern': 'none'}))
+            with self.assertRaises(caddix.CaddixSessionError):
+                db.delete('test_underscore_table', where={})
+            db.execute('DROP TABLE test_underscore_table')
+            db.commit()
+
 
 if __name__ == '__main__':
     unittest.main()

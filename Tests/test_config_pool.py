@@ -202,6 +202,49 @@ class TestConfigAndPool(unittest.TestCase):
         caddix.Setup(name='no_db_profile')
         self.assertNotIn('no_db_profile', Configs.configs)
         self.assertEqual(len(Configs.configs), before)
+    def _terminate_backend(self, profile, pid):
+        # Simulates a server restart / idle timeout for one pooled connection
+        with psycopg.connect(Configs.configs[profile]['dsn']) as admin:
+            admin.execute("SELECT pg_terminate_backend(%s)", (pid,))
+            admin.commit()
+        time.sleep(0.2)
+
+    def test_pre_ping_replaces_connection_closed_by_server(self):
+        fresh_setup(name='ping_on', databasename='caddix', hostname='localhost', username='caddix',
+                    password='caddix', max_connections=1, pre_ping=True)
+        with caddix.DatabaseSession('ping_on') as db:
+            old_pid = db.execute_fetchscalar("SELECT pg_backend_pid()")
+        self._terminate_backend('ping_on', old_pid)
+
+        with caddix.DatabaseSession('ping_on') as db:
+            new_pid = db.execute_fetchscalar("SELECT pg_backend_pid()")
+        self.assertNotEqual(new_pid, old_pid)
+
+        # A live connection is still reused with pre_ping enabled
+        with caddix.DatabaseSession('ping_on') as db:
+            self.assertEqual(db.execute_fetchscalar("SELECT pg_backend_pid()"), new_pid)
+
+    def test_without_pre_ping_dead_connection_fails_once(self):
+        fresh_setup(name='ping_off', databasename='caddix', hostname='localhost', username='caddix',
+                    password='caddix', max_connections=1)
+        self.assertFalse(Configs.configs['ping_off']['pre_ping'])
+        with caddix.DatabaseSession('ping_off') as db:
+            old_pid = db.execute_fetchscalar("SELECT pg_backend_pid()")
+        self._terminate_backend('ping_off', old_pid)
+
+        with self.assertRaises(caddix.CaddixError):
+            with caddix.DatabaseSession('ping_off') as db:
+                db.execute("SELECT 1")
+        with caddix.DatabaseSession('ping_off') as db:
+            self.assertNotEqual(db.execute_fetchscalar("SELECT pg_backend_pid()"), old_pid)
+
+    def test_options_set_server_parameters(self):
+        fresh_setup(name='with_options', databasename='caddix', hostname='localhost', username='caddix',
+                    password='caddix', options='-c statement_timeout=1234 -c lock_timeout=567')
+        with caddix.DatabaseSession('with_options') as db:
+            self.assertEqual(db.execute_fetchscalar("SHOW statement_timeout"), '1234ms')
+            self.assertEqual(db.execute_fetchscalar("SHOW lock_timeout"), '567ms')
+
 
 if __name__ == '__main__':
     unittest.main()

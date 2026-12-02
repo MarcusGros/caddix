@@ -11,7 +11,7 @@
 ## 🚀 Key Features & Advantages
 
 - **Boilerplate-Free CRUD**: High-level Python methods for querying, inserting, updating, and deleting rows without writing raw SQL strings for simple tasks.
-- **Built-in Connection Pooling**: Thread-safe connection pool with configurable Time-To-Live (`TTL`), automatic health checks, and reconnects.
+- **Built-in Connection Pooling**: Thread-safe pool that reuses open connections. On reuse it discards closed, broken or expired (`ttl`) connections and opens new ones as needed; optional `pre_ping` detects connections the server has closed.
 - **Transaction Safety (Rollback-by-Default)**: Sessions automatically roll back uncommitted changes when exiting context manager blocks or on unhandled exceptions.
 - **Accident Protection**: `update()` and `delete()` without WHERE filters refuse to run unless you pass `allow_all=True`.
 - **SQL-Injection Safe**: Secure SQL generation using `psycopg.sql.Identifier` and strict parameter binding.
@@ -86,7 +86,8 @@ For in-depth guides, complete API listings, and developer documentation, explore
 
 - The standard suite and four stress tests passed on Linux across all 15 combinations of Python 3.10–3.14 and PostgreSQL 16–18.
 - Stress tests cover sequential and parallel CRUD, batch operations, SQL and fetch helpers, functions, procedures, metadata, transactions, error recovery and connection pool reuse.
-- These tests do not cover every scenario, sustained load, multiple processes, Windows or macOS. See the [Developer Guide](https://github.com/MarcusGros/caddix/blob/main/docs/DEVELOPER_GUIDE.md) for results and limitations.
+- A Windows smoke test of version 1.1.1 (Windows 11, Python 3.12 and 3.14, PostgreSQL 18) passed 18 of 19 checks; the one failure was a pooled connection closed by the server, which `pre_ping=True` now handles.
+- These tests do not cover every scenario, sustained load, multiple processes or macOS. See the [Developer Guide](https://github.com/MarcusGros/caddix/blob/main/docs/DEVELOPER_GUIDE.md) for results and limitations.
 
 ---
 

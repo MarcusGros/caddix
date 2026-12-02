@@ -24,13 +24,21 @@ class Configs:
     :param connect_timeout: Connection timeout in seconds.
     :param verbose: Include SQL and parameters in wrapped errors; may expose secrets.
     :param application_name: Application name reported to PostgreSQL.
-    :param ttl: Lifetime of a pooled connection in seconds, checked on acquisition.
+    :param ttl: Maximum age of a pooled connection in seconds, counted from when
+        it was opened (not an idle timeout and not reset on return). Checked only
+        when a connection is taken from the pool.
     :param max_connections: Maximum retained idle connections, not an active limit.
+        A connection returned while this many are idle is closed.
     :param default_rowfactory: Psycopg row factory used by new sessions.
     :param cursor_factory: If provided, overrides ``default_rowfactory``.
     :param client_encoding: PostgreSQL client encoding, or None to leave it unset.
         This also affects successful sessions and may help decode connection errors
         when their actual encoding is known.
+    :param options: libpq ``options`` string for server settings applied to every
+        connection, e.g. ``'-c statement_timeout=5000 -c lock_timeout=2000'``.
+    :param pre_ping: If true, test each pooled connection with ``SELECT 1`` before
+        handing it out and replace it if the server has closed it. Costs one round
+        trip per session; default False.
     :raises CaddixSessionError: If a profile with this name is already registered.
     :ivar configs: Read-only view of the profile names and their connection
         settings; each profile is read-only as well. Profiles can only be added
@@ -43,7 +51,8 @@ class Configs:
     def __init__(self, databasename=None, username=None, password=None, hostname=None, port=5432,
                  name='default', connect_timeout=10, verbose=False,
                  application_name='python', ttl=10, max_connections=10,
-                 default_rowfactory=dict_row, cursor_factory=None, client_encoding=None):
+                 default_rowfactory=dict_row, cursor_factory=None, client_encoding=None,
+                 options=None, pre_ping=False):
         if cursor_factory is not None:
             default_rowfactory = cursor_factory
 
@@ -66,12 +75,14 @@ class Configs:
                     port=port,
                     connect_timeout=connect_timeout,
                     application_name=application_name,
-                    client_encoding=client_encoding
+                    client_encoding=client_encoding,
+                    options=options
                 ),
                 'ttl': ttl,
                 'default_rowfactory': default_rowfactory,
                 'max_connections': max_connections,
-                'verbose': verbose
+                'verbose': verbose,
+                'pre_ping': pre_ping
             })
 
     def __getitem__(self, item):

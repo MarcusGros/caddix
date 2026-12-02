@@ -31,7 +31,10 @@ class DatabaseSession:
     does not commit automatically. Commit explicitly to preserve changes.
     Query helpers use the configured row factory unless otherwise documented.
     Keyword column and parameter names with exactly one leading underscore
-    have that underscore removed; double-leading underscores are unchanged.
+    have that underscore removed (``_from`` -> ``from``); double-leading
+    underscores are unchanged. Dictionaries (``values=``, ``where=`` and batch
+    rows) are always used verbatim, so ``{'_intern': 1}`` addresses the column
+    ``_intern``.
 
     :param configname: Registered configuration name; defaults to ``default``.
     :param cursor_factory: Optional truthy psycopg row factory override.
@@ -116,18 +119,17 @@ class DatabaseSession:
         :returns: None. ``last_query`` is updated before execution.
         """
         self.last_query = str(query)
-        clean_kwargs = self.__kwargs__(kwargs)
-        self._log_query(args if args else clean_kwargs)
+        if args:
+            params = args[0] if len(args) == 1 and isinstance(args[0], (tuple, list, dict)) else args
+        else:
+            params = self.__kwargs__(kwargs) or None
+        self._log_query(params)
         try:
-            if args:
-                params = args[0] if len(args) == 1 and isinstance(args[0], (tuple, list, dict)) else args
-                self.cur.execute(query, params)
-            elif clean_kwargs:
-                self.cur.execute(query, clean_kwargs)
-            else:
+            if params is None:
                 self.cur.execute(query)
+            else:
+                self.cur.execute(query, params)
         except psycopg.Error as e:
-            params = args if args else clean_kwargs
             raise CaddixError(e, self.last_query, params, verbose=self.cnf.get('verbose', False)) from None
 
     def executemany(self, query, values):
@@ -253,37 +255,57 @@ class DatabaseSession:
         self.execute(query, *args, **kwargs)
         return self.fetchlist()
 
-    def _execute_select(self, tablename: str, columns: Sequence[str] | str = ('*',), **kwargs):
-        kwargs = self.__kwargs__(kwargs)
-        query, params = build_select_query(con=self.con, tablename=tablename, columns=columns, **kwargs)
-        self.execute(query, **params)
+    def _merge_columns(self, mapping, kwargs, argname):
+        """Combine a verbatim ``mapping`` with underscore-stripped keyword arguments.
 
-    def select_all(self, tablename: str, columns: Sequence[str] | str = ('*',), **kwargs):
+        :raises CaddixSessionError: If a column is given in both forms.
+        """
+        merged = self.__kwargs__(kwargs)
+        if mapping:
+            for col, val in mapping.items():
+                if col in merged:
+                    raise CaddixSessionError(
+                        f'Column "{col}" is given both in {argname}= and as a keyword argument'
+                    )
+                merged[col] = val
+        return merged
+
+    def _execute_select(self, tablename: str, columns: Sequence[str] | str = ('*',), where=None, **kwargs):
+        filters = self._merge_columns(where, kwargs, 'where')
+        query, params = build_select_query(self.con, tablename, columns, **filters)
+        self.execute(query, params)
+
+    def select_all(self, tablename: str, columns: Sequence[str] | str = ('*',), where: dict[str, Any] | None = None,
+                   **kwargs):
         """Select and fetch all matching rows from ``tablename``.
 
         :param columns: Column names, a comma-separated string, or ``*``.
+        :param where: Equality filters used verbatim (no underscore stripping);
+            combined with ``kwargs``. A column in both raises CaddixSessionError.
         :param kwargs: ANDed equality filters; None means IS NULL. No filters
             selects all rows. See the class docstring for underscore handling.
         :returns: Remaining rows as a list, using the configured row factory.
         :raises CaddixError: If query execution fails.
         """
-        self._execute_select(tablename, columns=columns, **kwargs)
+        self._execute_select(tablename, columns, where, **kwargs)
         return self.fetchall()
 
-    def select_one(self, tablename: str, columns: Sequence[str] | str = ('*',), **kwargs):
+    def select_one(self, tablename: str, columns: Sequence[str] | str = ('*',), where: dict[str, Any] | None = None,
+                   **kwargs):
         """Select as in ``select_all`` and fetch one row, or None.
 
         No ordering or SQL LIMIT is added.
         """
-        self._execute_select(tablename, columns=columns, **kwargs)
+        self._execute_select(tablename, columns, where, **kwargs)
         return self.fetchone()
 
-    def select_scalar(self, tablename: str, column: str, **kwargs):
+    def select_scalar(self, tablename: str, column: str, where: dict[str, Any] | None = None, **kwargs):
         """Select ``column`` with ``select_all`` filters; return its first value or None."""
-        self._execute_select(tablename, columns=[column], **kwargs)
+        self._execute_select(tablename, [column], where, **kwargs)
         return self.fetchscalar()
 
-    def select_many(self, tablename: str, size: int, columns: Sequence[str] | str = ('*',), **kwargs):
+    def select_many(self, tablename: str, size: int, columns: Sequence[str] | str = ('*',),
+                    where: dict[str, Any] | None = None, **kwargs):
         """Select as in ``select_all`` and fetch up to ``size`` rows.
 
         :raises CaddixSessionError: If size is None or not positive.
@@ -291,90 +313,98 @@ class DatabaseSession:
         """
         if size is None or size <= 0:
             raise CaddixSessionError('select_many() requires size > 0')
-        self._execute_select(tablename, columns=columns, **kwargs)
+        self._execute_select(tablename, columns, where, **kwargs)
         return self.fetchmany(size)
 
-    def select_list(self, tablename: str, column: str, **kwargs):
+    def select_list(self, tablename: str, column: str, where: dict[str, Any] | None = None, **kwargs):
         """Select ``column`` with ``select_all`` filters and return its values as a list."""
-        self._execute_select(tablename, columns=[column], **kwargs)
+        self._execute_select(tablename, [column], where, **kwargs)
         return self.fetchlist()
 
-    def select_dict(self, tablename: str, column_key: str, column_value: str, **kwargs):
+    def select_dict(self, tablename: str, column_key: str, column_value: str, where: dict[str, Any] | None = None,
+                    **kwargs):
         """Select two columns with ``select_all`` filters and return a dict.
 
         Duplicate keys overwrite earlier values; keys must be hashable.
         """
-        self._execute_select(tablename, columns=[column_key, column_value], **kwargs)
+        self._execute_select(tablename, [column_key, column_value], where, **kwargs)
         return self.fetchdict()
 
     # ===== for easy data-manipulation =====
 
-    def insert(self, tablename: str, returning=None, **kwargs):
-        """Insert one row from keyword column values.
+    def insert(self, tablename: str, returning=None, values: dict[str, Any] | None = None, **kwargs):
+        """Insert one row from column values.
 
         :param tablename: Table name, optionally schema-qualified.
         :param returning: Column names or ``*`` for RETURNING; falsy disables it.
+        :param values: Column values used verbatim (no underscore stripping);
+            combined with ``kwargs``.
         :param kwargs: Column values; see class docstring for underscore handling.
         :returns: One returned row if requested, otherwise None.
+        :raises CaddixSessionError: If a column is given in ``values`` and as keyword.
         :raises CaddixError: If execution fails. No commit is performed.
         """
-        kwargs = self.__kwargs__(kwargs)
-        query, safe_params = build_insert_query(self.con, tablename, kwargs, returning=returning)
-        self.execute(query, **safe_params)
+        columns = self._merge_columns(values, kwargs, 'values')
+        query, safe_params = build_insert_query(self.con, tablename, columns, returning=returning)
+        self.execute(query, safe_params)
         if returning:
             return self.fetchone()
         return None
 
     def update(self, tablename: str, values: dict[str, Any] | None = None, returning=None, check_changes: bool = False,
-               allow_all: bool = False, **kwargs):
-        """Update rows using ``values`` and keyword equality filters.
+               allow_all: bool = False, where: dict[str, Any] | None = None, **kwargs):
+        """Update rows using ``values`` and equality filters.
 
         None filter values mean IS NULL. Updating without filters requires
         ``allow_all=True``. With ``check_changes``, only rows distinct from at
         least one supplied value are updated. ``returning`` selects returned
         columns.
 
+        :param values: Columns to set, used verbatim (no underscore stripping).
+        :param where: Equality filters used verbatim; combined with ``kwargs``.
         :param allow_all: Permit updating every row when no filters are given.
         :returns: Returned rows when requested, otherwise None; if ``values``
             is empty, no query runs and [] or 0 is returned respectively.
         :raises CaddixSessionError: If no filters are given and allow_all is false.
         :raises CaddixError: If execution fails. No commit is performed.
         """
-        kwargs = self.__kwargs__(kwargs)
-        values = {} if values is None else self.__kwargs__(values)
+        filters = self._merge_columns(where, kwargs, 'where')
+        values = {} if values is None else dict(values)
         query, safe_params, has_set = build_update_query(
-            self.con, tablename, values, returning=returning, check_changes=check_changes, **kwargs
+            self.con, tablename, values, returning=returning, check_changes=check_changes, **filters
         )
         if not has_set:
             return [] if returning else 0
-        if not kwargs and not allow_all:
+        if not filters and not allow_all:
             raise CaddixSessionError(
                 f"Updating all rows in '{tablename}' without WHERE conditions is disabled by default. "
                 f"Pass allow_all=True to confirm a full table update."
             )
 
-        self.execute(query, **safe_params)
+        self.execute(query, safe_params)
         if returning:
             return self.fetchall()
         return None
 
-    def delete(self, tablename: str, returning=None, allow_all: bool = False, **kwargs):
-        """Delete rows matching keyword equality filters (None means IS NULL).
+    def delete(self, tablename: str, returning=None, allow_all: bool = False, where: dict[str, Any] | None = None,
+               **kwargs):
+        """Delete rows matching equality filters (None means IS NULL).
 
         :param returning: Column names or ``*`` to fetch deleted rows.
+        :param where: Equality filters used verbatim; combined with ``kwargs``.
         :param allow_all: Permit deletion without filters when true.
         :returns: Returned rows if requested, otherwise None; does not commit.
         :raises CaddixSessionError: If no filters are given and allow_all is false.
         :raises CaddixError: If execution fails.
         """
-        kwargs = self.__kwargs__(kwargs)
-        if not kwargs and not allow_all:
+        filters = self._merge_columns(where, kwargs, 'where')
+        if not filters and not allow_all:
             raise CaddixSessionError(
                 f"Deleting all rows from '{tablename}' without WHERE conditions is disabled by default. "
                 f"Pass allow_all=True to confirm full table deletion."
             )
-        query, safe_params = build_delete_query(self.con, tablename, returning=returning, **kwargs)
-        self.execute(query, **safe_params)
+        query, safe_params = build_delete_query(self.con, tablename, returning=returning, **filters)
+        self.execute(query, safe_params)
         if returning:
             return self.fetchall()
         return None
@@ -383,6 +413,8 @@ class DatabaseSession:
 
     def insert_batch(self, tablename, values, returning=None):
         """Insert mappings from ``values`` using first-row keys as columns.
+
+        Mapping keys are used verbatim as column names (no underscore stripping).
 
         Without ``returning``, COPY is used; missing keys become None and extra
         keys are ignored. With ``returning``, psycopg ``executemany`` is used
@@ -394,7 +426,7 @@ class DatabaseSession:
         if not values:
             return 0
 
-        clean_values = [self.__kwargs__(v) for v in values]
+        clean_values = [dict(v) for v in values]
         first_row = clean_values[0]
         columns = list(first_row.keys())
 
@@ -433,7 +465,7 @@ class DatabaseSession:
         return self.fetchall()
 
     def update_batch(self, tablename, values, update_columns, where_columns, returning=None, check_changes: bool = False):
-        """Execute an update for each mapping in ``values``.
+        """Execute an update for each mapping in ``values`` (keys used verbatim).
 
         Column arguments accept sequences or comma-separated strings;
         ``update_columns='*'`` derives columns from the first row excluding
@@ -449,7 +481,7 @@ class DatabaseSession:
         if not values:
             return 0
 
-        clean_values = [self.__kwargs__(v) for v in values]
+        clean_values = [dict(v) for v in values]
         first_row = clean_values[0]
 
         if update_columns == '*' or (isinstance(update_columns, (list, tuple)) and len(update_columns) == 1 and update_columns[0] == '*'):
@@ -479,7 +511,7 @@ class DatabaseSession:
         return self.cur.rowcount
 
     def upsert_batch(self, tablename, values, conflict_columns=None, update_columns='*', returning=None, conflict_target=None, check_changes: bool = False):
-        """Execute INSERT ON CONFLICT for each mapping in ``values``.
+        """Execute INSERT ON CONFLICT for each mapping in ``values`` (keys used verbatim).
 
         Columns come from the first row. ``conflict_target`` is a fallback for
         ``conflict_columns`` when the latter is None. Column lists may be
@@ -502,7 +534,7 @@ class DatabaseSession:
         if conflict_columns is None:
             raise CaddixSessionError('conflict_columns is required for upsert_batch')
 
-        clean_values = [self.__kwargs__(v) for v in values]
+        clean_values = [dict(v) for v in values]
         first_row = clean_values[0]
         columns = list(first_row.keys())
 
@@ -599,7 +631,7 @@ class DatabaseSession:
 
     # ===== other helpful thinks =====
 
-    def exists(self, tablename: str, **kwargs) -> bool:
+    def exists(self, tablename: str, where: dict[str, Any] | None = None, **kwargs) -> bool:
         """Return whether a row matches the ``select_all`` equality filters.
 
         An undefined table returns False. Inside an open transaction the check
@@ -610,7 +642,7 @@ class DatabaseSession:
         if in_txn:
             self._savepoint_command("SAVEPOINT caddix_exists")
         try:
-            self._execute_select(tablename, ('*',), **kwargs)
+            self._execute_select(tablename, ('*',), where, **kwargs)
             found = self.fetchone() is not None
         except CaddixError as e:
             if isinstance(getattr(e, 'orig', None), psycopg.errors.UndefinedTable):

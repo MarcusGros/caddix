@@ -16,6 +16,11 @@ class PGPool:
     connection details and time-to-live (TTL) values for individual connections. The pooling mechanism
     is implemented using Python's `queue.Queue` for thread-safety when accessing pooled connections.
 
+    On acquisition, idle connections are skipped and closed if they are closed or
+    broken, older than ``ttl`` or cannot be rolled back to an idle state. With
+    ``pre_ping=True`` in the profile, each candidate is also tested with
+    ``SELECT 1``. If no usable idle connection is left, a new one is opened.
+
     :param configname: Registered profile name. An unknown name raises KeyError.
     :raises psycopg.Error: If opening a new connection fails; errors are not wrapped.
 
@@ -40,6 +45,7 @@ class PGPool:
         dsn = cnf['dsn']
         ttl = cnf.get('ttl', 10)
         max_connections = cnf.get('max_connections', 10)
+        pre_ping = cnf.get('pre_ping', False)
         self.queue = self.queues.setdefault(configname, queue.Queue(maxsize=max_connections))
 
         self.con = None
@@ -68,6 +74,17 @@ class PGPool:
                     except psycopg.Error:
                         pass
                     continue
+                # Optional liveness check: the server may have closed an idle connection
+                if pre_ping:
+                    try:
+                        con.execute("SELECT 1")
+                        con.rollback()
+                    except psycopg.Error:
+                        try:
+                            con.close()
+                        except psycopg.Error:
+                            pass
+                        continue
 
                 self.con = con
                 self.expire = expire

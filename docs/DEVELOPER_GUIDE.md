@@ -86,7 +86,8 @@ Application -> DatabaseSession(configname)
                     |
                     +--> Retrieves (con, expire) from queue.Queue
                     |    If queue is empty: connects via psycopg.connect(dsn), expire = now + ttl
-                    |    If expired (expire < now): closes connection, reconnects
+                    |    Skips + closes candidates that are closed/broken, expired (expire < now),
+                    |    not resettable to IDLE, or (pre_ping=True) fail SELECT 1
                     |
                     v
                  DatabaseSession binds active con & cur
@@ -105,6 +106,7 @@ When calling `select_all('users', columns=['id', 'name'], active=True, deleted_a
 Python syntax does not allow reserved keywords like `from`, `class`, or `type` as direct keyword arguments in function calls.
 `DatabaseSession.__kwargs__(kwargs)` inspects all passed keys:
 - If a key starts with `_` (e.g. `_from`), the leading underscore is stripped (`from`) and mapped accordingly.
+- Only keyword arguments are stripped. Dicts (`values=`, `where=`, batch rows) are used verbatim; `DatabaseSession._merge_columns` combines a dict with stripped keywords and raises `CaddixSessionError` on a column given in both.
 
 ---
 
@@ -167,7 +169,7 @@ uv run python -m unittest discover -s Tests
 
 ### Standard test results
 
-The standard suite currently contains 90 tests (plus 4 opt-in stress tests). The
+The standard suite currently contains 94 tests (plus 4 opt-in stress tests). The
 results below were recorded for version 1.1.1, which had 85 tests.
 
 On 2026-11-24, the standard pytest suite was run on Linux for every combination
@@ -188,6 +190,38 @@ run on the same date also passed all 85 tests for each Python version against
 PostgreSQL 18. These results cover this Linux environment, not Windows or macOS.
 The CI configuration covers Python 3.10–3.14 against PostgreSQL 16–18; consult
 GitHub Actions for actual CI results.
+
+### Windows smoke test (version 1.1.1)
+
+A manual smoke test was run on Windows 11 (10.0.26200) with Python 3.14.6 and
+3.12.13 (via `uv`), psycopg 3.3.9 (`binary`, bundled libpq 18.0.4) and
+PostgreSQL 18.6 in Docker (`client_encoding = UTF8`). Results were identical
+on both Python versions; 18 of 19 checks passed. Source: GitHub issue #7.
+
+| Check | Result |
+|---|---|
+| `Setup` + connect, `application_name` visible in `pg_stat_activity` | ✅ |
+| `insert` / `update` / `delete` with `returning` | ✅ |
+| `select_all/one/scalar/many/list/dict`, `exists`, `tabledesc` | ✅ |
+| `insert_batch`, `upsert_batch`, `update_batch` | ✅ |
+| Type round-trip: `Decimal`, `date`, tz-aware `datetime`, `uuid`, `jsonb`, 5 MB `bytea`, `int[]`, Unicode, `NULL` | ✅ |
+| Default rollback without `commit()` | ✅ |
+| Exception inside `with` → rollback, connection reusable | ✅ |
+| `CaddixError.orig.sqlstate` (23505, 42703, 42P01) | ✅ |
+| Leading underscore stripping (`_class=` → `class`) | ✅ |
+| `func_scalar` | ✅ |
+| Pool reuses connection (same backend PID) | ✅ |
+| Pool `ttl` expiry → new connection | ✅ |
+| Pool never waits: 30 concurrent sessions with `max_connections=5` → 30 backends | ✅ |
+| One session used sequentially from 8 OS threads (`anyio.to_thread` pattern) | ✅ |
+| Parallel load: 20 threads × 200 queries | ✅ ~6,700–7,000 queries/s |
+| Large result: 200k rows `execute_fetchall` | ✅ 0.25–0.45 s |
+| Pooled idle connection terminated by server → next session | ❌ first query failed; fixed in 1.2.0 with opt-in `pre_ping=True` |
+| Wrong port, `hostname="127.0.0.1"`, `connect_timeout=3` | ✅ `ConnectionTimeout` after 3.0 s |
+| Wrong port, `hostname="localhost"`, `connect_timeout=3` | ✅ `ConnectionTimeout` after 6.0 s (both `::1` and `127.0.0.1` tried) |
+
+The automated test suite has not been run on Windows. See the Windows notes in
+the user guide for the `localhost` timeout and console encoding.
 
 ### Stress tests
 
