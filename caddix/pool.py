@@ -24,6 +24,8 @@ class PGPool:
     broken, older than ``ttl`` or cannot be rolled back to an idle state. With
     ``pre_ping=True`` in the profile, each candidate is also tested with
     ``SELECT 1``. If no usable idle connection is left, a new one is opened.
+    With ``reset_on_release`` (default) a returned connection is cleaned with
+    ``DISCARD ALL`` before it is pooled again.
 
     Each process has its own idle queues: after ``fork()`` the child starts
     with empty queues, and connections inherited from the parent are never
@@ -59,6 +61,8 @@ class PGPool:
         ttl = cnf.get('ttl', 10)
         max_connections = cnf.get('max_connections', 10)
         pre_ping = cnf.get('pre_ping', False)
+        self.reset_on_release = cnf.get('reset_on_release', True)
+        self.prepare_threshold = cnf.get('prepare_threshold', 5)
         self.queue = self.queues.setdefault(configname, queue.Queue(maxsize=max_connections))
 
         self.con = None
@@ -103,7 +107,7 @@ class PGPool:
                 self.expire = expire
                 break
             except queue.Empty:
-                self.con = _connect(dsn)
+                self.con = _connect(dsn, self.prepare_threshold)
                 self.expire = time.time() + ttl
                 break
 
@@ -127,13 +131,15 @@ class PGPool:
         if os.getpid() != self.pid:
             _detach(con)
             return
+        if self.queue.full():
+            _close(con)
+            return
+        if self.reset_on_release and not _reset(con):
+            return
         try:
             self.queue.put_nowait((con, expire))
         except queue.Full:
-            try:
-                con.close()
-            except psycopg.Error:
-                pass
+            _close(con)
 
     @classmethod
     def close_all(cls, configname=None):
@@ -182,15 +188,45 @@ class PGPool:
 
         :raises CaddixError: If connecting fails; ``orig`` holds the psycopg error.
         """
-        return _connect(Configs.configs[self.configname]['dsn'])
+        cnf = Configs.configs[self.configname]
+        return _connect(cnf['dsn'], cnf.get('prepare_threshold', 5))
 
 
-def _connect(dsn):
+def _connect(dsn, prepare_threshold=5):
     """Open a connection; wrap failures in CaddixError (never verbose: the DSN holds the password)."""
     try:
-        return psycopg.connect(conninfo=dsn)
+        return psycopg.connect(conninfo=dsn, prepare_threshold=prepare_threshold)
     except psycopg.Error as e:
         raise CaddixError(e, None, None) from None
+
+
+def _close(con):
+    try:
+        con.close()
+    except psycopg.Error:
+        pass
+
+
+def _reset(con):
+    """Clear all session state with DISCARD ALL; close the connection and return False on failure.
+
+    DISCARD ALL cannot run inside a transaction block, so it runs in autocommit
+    mode; the connection's autocommit setting is restored afterwards. Psycopg
+    drops its own prepared statement cache when it sees DISCARD ALL.
+    """
+    try:
+        if con.info.transaction_status != TransactionStatus.IDLE:
+            con.rollback()
+        autocommit = con.autocommit
+        con.autocommit = True
+        try:
+            con.execute("DISCARD ALL")
+        finally:
+            con.autocommit = autocommit
+        return True
+    except psycopg.Error:
+        _close(con)
+        return False
 
 
 def _detach(con):

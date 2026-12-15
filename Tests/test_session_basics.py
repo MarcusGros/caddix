@@ -150,7 +150,16 @@ class TestSessionBasics(unittest.TestCase):
             self.assertTrue(db.exists('public.test_session_table'))
             self.assertTrue(db.exists('test_session_table', title='Item A'))
             self.assertFalse(db.exists('test_session_table', title='Non-Existent'))
-            self.assertFalse(db.exists('non_existent_table_xyz'))
+
+    def test_missing_table_raises(self):
+        # Also a differently cased name: identifiers are case-sensitive, "Test_Session_Table" does not exist
+        for missing in ('non_existent_table_xyz', 'Test_Session_Table', 'public.non_existent_table_xyz'):
+            for call in (lambda db: db.exists(missing), lambda db: db.exists(missing, title='x'),
+                         lambda db: db.tabledesc(missing), lambda db: db.tabledesc(missing, asdict=True)):
+                with DatabaseSession() as db:
+                    with self.assertRaises(CaddixError) as ctx:
+                        call(db)
+                    self.assertIsInstance(ctx.exception.orig, psycopg.errors.UndefinedTable)
 
     def test_schema_introspection_tabledesc(self):
         with DatabaseSession() as db:
@@ -172,7 +181,6 @@ class TestSessionBasics(unittest.TestCase):
 
             desc_rows = db.tabledesc('test_session_table', asdict=False)
             self.assertEqual([r['name'] for r in desc_rows], ['id', 'title', 'is_active', 'score', 'notes'])
-            self.assertEqual(db.tabledesc('no_such_table'), [])
 
     def test_tabledesc_one_row_per_column_with_several_constraints(self):
         # PostgreSQL 18 stores NOT NULL as constraints, and a column can be key and foreign key at once;
@@ -193,17 +201,23 @@ class TestSessionBasics(unittest.TestCase):
             # Partitioned tables are described too
             db.execute("CREATE TABLE td_part (id int, at date) PARTITION BY RANGE (at)")
             self.assertEqual([r['name'] for r in db.tabledesc('public.td_part')], ['id', 'at'])
-            self.assertEqual(db.tabledesc('no_such_table', asdict=True), {})
+            # Views resolve too; unqualified names follow the search_path like queries do
+            db.execute("CREATE SCHEMA td_other")
+            db.execute("CREATE TABLE td_other.td_hidden (x int, \"Mixed\" text)")
+            db.execute("CREATE VIEW td_view AS SELECT id, note FROM td_child")
+            self.assertEqual([r['name'] for r in db.tabledesc('td_view')], ['id', 'note'])
+            db.execute("SET LOCAL search_path TO td_other, public")
+            self.assertEqual([r['name'] for r in db.tabledesc('td_hidden')], ['x', 'Mixed'])
+            self.assertEqual(db.select_all('td_hidden'), [])
 
-    def test_exists_missing_table_keeps_uncommitted_changes(self):
+    def test_exists_missing_table_aborts_transaction_like_any_error(self):
         with DatabaseSession() as db:
-            db.insert('test_session_table', title='Uncommitted')
-            self.assertFalse(db.exists('non_existent_table_xyz'))
-            # The earlier insert survives the failed lookup and is still committable
-            self.assertTrue(db.exists('test_session_table', title='Uncommitted'))
-            db.commit()
-        with DatabaseSession() as db:
-            self.assertTrue(db.exists('test_session_table', title='Uncommitted'))
+            db.insert('test_session_table', title='Discarded-by-error')
+            with self.assertRaises(CaddixError):
+                db.exists('non_existent_table_xyz')
+            self.assertEqual(db.con.info.transaction_status, TransactionStatus.INERROR)
+            db.rollback()
+            self.assertFalse(db.exists('test_session_table', title='Discarded-by-error'))
 
     def test_exists_in_aborted_transaction_raises_and_keeps_state(self):
         # No silent rollback: an aborted transaction stays aborted until the caller rolls back.

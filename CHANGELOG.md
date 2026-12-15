@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 - `PGPool.close_all()` closes idle pooled connections; also runs at interpreter exit.
+- `Setup(reset_on_release=True)`: pooled connections are cleaned with `DISCARD ALL` before reuse. Pass `False` to skip it.
+- `Setup(prepare_threshold=...)` is passed to psycopg; `None` disables prepared statements (e.g. for PgBouncer).
 
 ### Fixed
 - Each process now uses its own connection pool, also after `fork()`. A session opened before a fork cannot be used in the child.
@@ -17,9 +19,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `Setup` with an already registered name and identical settings is a no-op; different settings still raise.
 - Connection errors are raised as `CaddixError` (original psycopg error in `orig`). Code catching `psycopg.OperationalError` on connect must catch `CaddixError` instead.
 - `fetch*` methods raise `CaddixSessionError` after `close()` instead of returning empty results.
+- `exists()` and `tabledesc()` raise `CaddixError` for a missing table instead of returning `False` / `[]`.
+- `tabledesc()` resolves unqualified names through the `search_path` and also describes views.
+- `select_one()`, `select_scalar()` and `select_many()` add `LIMIT`; `exists()` uses `SELECT EXISTS`.
 
 ### Documentation
-- `exists()` in an aborted transaction and `tabledesc()` for a missing table.
+- `exists()` in an aborted transaction.
 
 ## [1.2.0] - 2026-12-02
 

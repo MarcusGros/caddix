@@ -123,7 +123,8 @@ def build_call_proc_query(con, procname: str, *args, **kwargs):
     return query.as_string(con), params
 
 
-def build_select_query(con, tablename: str, columns: Sequence[str] | str | None = None, **kwargs):
+def build_select_query(con, tablename: str, columns: Sequence[str] | str | None = None, limit: int | None = None,
+                       /, **kwargs):
     names = ['*'] if columns is None else split_names(columns, 'columns')
     if not names:
         raise CaddixSessionError("columns must not be empty; use '*' for all columns")
@@ -137,7 +138,20 @@ def build_select_query(con, tablename: str, columns: Sequence[str] | str | None 
     where_clause, safe_params = build_where_clause(kwargs, prefix='w')
     if where_clause:
         query += sql.SQL(" WHERE ") + where_clause
+    if limit is not None:
+        query += sql.SQL(" LIMIT {}").format(sql.Placeholder('limit'))
+        safe_params['limit'] = limit
 
+    return query.as_string(con), safe_params
+
+
+def build_exists_query(con, tablename: str, /, **kwargs):
+    """Build ``SELECT EXISTS (SELECT 1 FROM table WHERE ...)``; the server stops at the first match."""
+    query = sql.SQL("SELECT EXISTS (SELECT 1 FROM {table}").format(table=_sql_table(tablename))
+    where_clause, safe_params = build_where_clause(kwargs, prefix='w')
+    if where_clause:
+        query += sql.SQL(" WHERE ") + where_clause
+    query += sql.SQL(")")
     return query.as_string(con), safe_params
 
 

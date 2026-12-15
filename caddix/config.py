@@ -45,6 +45,13 @@ class Configs:
     :param pre_ping: If true, test each pooled connection with ``SELECT 1`` before
         handing it out and replace it if the server has closed it. Costs one round
         trip per session; default False.
+    :param reset_on_release: If true (default), run ``DISCARD ALL`` when a connection
+        returns to the pool, so settings (``SET``, ``SET ROLE``), temporary tables,
+        session advisory locks and ``LISTEN`` of one session never reach the next.
+        Costs one round trip per session; False keeps the previous behavior.
+    :param prepare_threshold: Passed to psycopg: number of executions after which a
+        query is prepared on the server. None disables preparing, e.g. behind
+        PgBouncer in transaction mode without prepared statement support. Default 5.
     :raises CaddixSessionError: If a profile with this name is already registered
         with different settings, or if settings are given without ``databasename``.
     :ivar configs: Read-only view of the profile names and their connection
@@ -59,7 +66,7 @@ class Configs:
                  name='default', connect_timeout=10, verbose=False,
                  application_name='python', ttl=10, max_connections=10,
                  default_rowfactory=dict_row, cursor_factory=None, client_encoding=None,
-                 options=None, pre_ping=False):
+                 options=None, pre_ping=False, reset_on_release=True, prepare_threshold=5):
         if databasename is None:
             given = locals()
             changed = [key for key, param in inspect.signature(Configs.__init__).parameters.items()
@@ -90,7 +97,9 @@ class Configs:
             'default_rowfactory': default_rowfactory,
             'max_connections': max_connections,
             'verbose': verbose,
-            'pre_ping': pre_ping
+            'pre_ping': pre_ping,
+            'reset_on_release': reset_on_release,
+            'prepare_threshold': prepare_threshold
         }
         with self._lock:
             existing = self._configs.get(name)

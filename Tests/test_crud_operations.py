@@ -1,8 +1,9 @@
+import psycopg
 from decimal import Decimal
 import unittest
 import caddix
 from testhelpers import fresh_setup
-from caddix.base import DatabaseSession
+from caddix.base import DatabaseSession, CaddixError
 
 
 class TestCRUDOperations(unittest.TestCase):
@@ -328,15 +329,19 @@ class TestCRUDOperations(unittest.TestCase):
                 db.update('crud_schema.items', values={'Name': 'one'}, id=1)
                 self.assertEqual(db.select_dict('crud_schema.items', 'id', 'Name'), {1: 'one', 2: 'B'})
                 self.assertTrue(db.exists('crud_schema.items', id=2))
-                self.assertFalse(db.exists('crud_schema.missing'))
-                self.assertFalse(db.exists('missing_schema.items'))
+                for missing in ('crud_schema.missing', 'missing_schema.items'):
+                    with DatabaseSession() as other, self.assertRaises(CaddixError) as ctx:
+                        other.exists(missing)
+                    self.assertIsInstance(ctx.exception.orig, psycopg.errors.UndefinedTable)
                 db.delete('crud_schema.items', id=2)
                 self.assertEqual(db.select_list('crud_schema.items', 'id'), [1])
                 desc = db.tabledesc('crud_schema.items', asdict=True)
                 self.assertTrue(desc['id']['primarykey'])
                 self.assertEqual(desc['Name']['type'], 'text')
-                # The unqualified name is not found because it is not in "public"
-                self.assertEqual(db.tabledesc('items'), [])
+                # Unqualified names resolve through the search_path ("public" here), like in queries
+                with DatabaseSession() as other, self.assertRaises(CaddixError) as ctx:
+                    other.tabledesc('items')
+                self.assertIsInstance(ctx.exception.orig, psycopg.errors.UndefinedTable)
         finally:
             with DatabaseSession() as db:
                 db.execute("DROP SCHEMA crud_schema CASCADE")

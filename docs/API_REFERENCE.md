@@ -64,6 +64,8 @@ caddix.Setup(
 - `client_encoding` *(str, optional)*: PostgreSQL client encoding passed to libpq. When set, Psycopg also uses it to decode connection errors; it affects successful sessions too. Default: unset.
 - `cursor_factory` *(callable, optional)*: Overrides `default_rowfactory` if set.
 - `options` *(str, optional)*: libpq `options` string with server settings applied to every connection of the profile, e.g. `'-c statement_timeout=5000 -c lock_timeout=2000 -c default_transaction_isolation=serializable'`. Default: unset.
+- `reset_on_release` *(bool, optional)*: Run `DISCARD ALL` when a connection returns to the pool, clearing `SET` values, role, temporary tables, session advisory locks and `LISTEN`. One round trip per session. Default: `True`.
+- `prepare_threshold` *(int | None, optional)*: Passed to `psycopg.connect`; `None` disables server-side prepared statements (PgBouncer transaction mode without prepared statement support). Default: `5`.
 - `pre_ping` *(bool, optional)*: Test each pooled connection with `SELECT 1` before handing it out; a connection closed by the server is replaced. One extra round trip per session. Default: `False`.
 
 ### Registration rules:
@@ -215,14 +217,14 @@ users = db.select_all('users', columns=['id', 'name'], active=True)
 ```
 
 #### `select_one(tablename, columns=['*'], where=None, **kwargs)`
-Returns the first matching row or `None`.
+Returns the first matching row or `None`. Adds `LIMIT 1`; no ordering.
 ```python
 user = db.select_one('users', id=1)
 row = db.select_one('contracts', where={'_intern': 'x'})
 ```
 
 #### `select_many(tablename, size, columns=['*'], where=None, **kwargs)`
-Returns up to `size` matching rows.
+Returns up to `size` matching rows. Adds `LIMIT size`; no ordering.
 ```python
 top_users = db.select_many('users', 5, active=True)
 ```
@@ -408,14 +410,14 @@ res = db.call_proc('calculate_stats', 5, 10, None, None)  # {'sum': 15, 'prod': 
 
 #### `exists(tablename: str, where: dict = None, **kwargs) -> bool`
 Efficiently tests whether at least one row matches the given conditions.
-Returns `False` if the table does not exist. Inside an open transaction the check runs under a savepoint, so a missing table does not discard earlier uncommitted changes. After a failed statement the transaction is aborted: `exists()` then raises `CaddixError` (`InFailedSqlTransaction`) like any other query until you call `rollback()`.
+Runs `SELECT EXISTS (...)`, so the server stops at the first match. A missing table raises `CaddixError` (`orig`: `psycopg.errors.UndefinedTable`) and aborts the transaction like any failed statement.
 ```python
 if db.exists('users', email='alice@example.com'):
     print("User already exists")
 ```
 
 #### `tabledesc(tablename: str, asdict: bool = False) -> list | dict`
-Retrieves column metadata for an ordinary or partitioned table directly from PostgreSQL system catalogs. Returns exactly one entry per column in column order; dropped columns are excluded.
+Retrieves column metadata for a table, partitioned table, view, materialized view or foreign table from the PostgreSQL system catalogs. The name is resolved like in a query (`search_path` for unqualified names, case-sensitive); a missing table raises `CaddixError` (`orig`: `psycopg.errors.UndefinedTable`). Returns exactly one entry per column in column order; dropped columns are excluded.
 - Provides column name, type, length, nullability, primary key, unique constraint, foreign key, and default values.
 - `asdict=True`: Returns a dictionary indexed by column names.
 - `asdict=False`: Returns a list of column metadata dictionaries.

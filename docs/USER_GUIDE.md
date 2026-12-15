@@ -136,6 +136,8 @@ with caddix.DatabaseSession(configname='analytics') as db:
 | `client_encoding` | `str` | `None` | PostgreSQL client encoding passed to libpq (see [§11](#11-error-handling--debugging)). |
 | `options` | `str` | `None` | libpq `options` string with server settings for every connection of this profile, e.g. `'-c statement_timeout=5000 -c lock_timeout=2000'`. |
 | `pre_ping` | `bool` | `False` | Test each pooled connection with `SELECT 1` before handing it out and replace it if the server has closed it (see [§2](#2-connection-pool-caddixpgpool)). |
+| `reset_on_release` | `bool` | `True` | Run `DISCARD ALL` when a connection returns to the pool, so session state (see [§2](#2-connection-pool-caddixpgpool)) never reaches the next session. One extra round trip per session; `False` skips it. |
+| `prepare_threshold` | `int \| None` | `5` | Passed to psycopg: executions after which a query is prepared on the server. `None` disables preparing (PgBouncer in transaction mode without prepared statement support). |
 
 ---
 
@@ -154,6 +156,8 @@ Caddix manages connections via a thread-safe `queue.Queue` backed pool.
   If no candidate passes, a new connection is opened. There is no background thread; nothing is checked while connections sit idle.
 - **TTL Semantics**: `ttl` is the maximum age of a connection, counted from when it was opened. It is not an idle timeout and is not reset when the connection returns to the pool. A session that takes a connection just before it expires keeps it until the session ends.
 - **Returning Connections**: On exit the session rolls back and returns the connection. If the pool already holds `max_connections` idle connections, the returned one is closed instead. Closed or broken connections are not returned.
+- **Clean Connections**: With `reset_on_release=True` (default) a returned connection is cleaned with `DISCARD ALL`: settings changed with `SET` (`search_path`, `statement_timeout`, `SET ROLE`, ...), temporary tables, session-level advisory locks and `LISTEN` registrations end with the session that created them, even if it committed. This costs one round trip per session. With `reset_on_release=False` such state stays on the connection and is seen by whichever session gets it next. Caddix deliberately has no autocommit, isolation level or read-only mode; do not change these flags on `db.con` (set the isolation level through `options` instead, see [Isolation Level and Session Settings](#isolation-level-and-session-settings)).
+- **PgBouncer**: In transaction pooling mode, consecutive transactions of one session may run on different server connections. If PgBouncer does not track prepared statements (`max_prepared_statements = 0`, or versions before 1.21), set `prepare_threshold=None` to avoid errors such as `prepared statement "_pg3_0" does not exist`.
 - **Connections Closed by the Server**: If the server ends an idle connection (restart, `pg_terminate_backend`, `idle_session_timeout`, a firewall or NAT timeout), psycopg only notices on the next query. Without `pre_ping`, the first query of the next session using that connection fails with a `CaddixError`; the broken connection is then discarded and later sessions work again. With `pre_ping=True` the dead connection is detected and replaced before the session gets it, at the cost of one extra round trip per session. A `ttl` shorter than the server's or network's idle timeout reduces, but does not remove, the risk.
 - **Standalone Connection**: You can obtain a direct, unmanaged `psycopg.Connection` using `single_connect()` if needed:
   ```python
@@ -413,6 +417,8 @@ with caddix.DatabaseSession() as db:
     # 3. select_many: limit result set size
     recent_signups = db.select_many('users', size=5, active=True)
 ```
+
+`select_one`, `select_scalar` and `select_many` add `LIMIT 1` or `LIMIT size`, so only the rows returned are transferred. None of them adds an ordering: without `ORDER BY` (raw SQL) PostgreSQL may return any matching rows.
 
 ### Scalar, List & Dict SELECTs (`select_scalar`, `select_list`, `select_dict`)
 
@@ -802,7 +808,7 @@ with caddix.DatabaseSession() as db:
         print("An account with this email already exists.")
 ```
 
-If the table does not exist, `exists()` returns `False`. Inside a transaction with uncommitted changes it uses a savepoint, so those changes are kept. After a failed statement the transaction is aborted, so `exists()` raises `CaddixError` like any other query until you call `db.rollback()`.
+`exists()` runs `SELECT EXISTS (...)`: the server stops at the first match and returns one boolean, however large the table is. A table that does not exist raises `CaddixError` (`e.orig` is `psycopg.errors.UndefinedTable`) and, like any failed statement, aborts the transaction until `db.rollback()`. Table and column names are case-sensitive identifiers: `exists('Users')` looks for a table created as `"Users"`, not for `users`.
 
 ### Inspect Table Structure (`tabledesc`)
 
@@ -819,7 +825,7 @@ with caddix.DatabaseSession() as db:
     print("Default value for created_at:", schema['created_at']['default'])
 ```
 
-If the table does not exist, `tabledesc()` returns `[]` (or `{}` with `asdict=True`) instead of raising.
+`tabledesc()` resolves names like a query does: schema-qualified names directly, unqualified names through the `search_path`, case-sensitive. It describes tables, partitioned tables, views, materialized views and foreign tables. A table that does not exist raises `CaddixError` (`e.orig` is `psycopg.errors.UndefinedTable`).
 
 ---
 

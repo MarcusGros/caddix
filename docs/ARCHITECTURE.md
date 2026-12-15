@@ -76,7 +76,7 @@ graph TD
 6. **Transaction Completion**:
    - Calling `db.commit()` commits pending changes permanently.
    - When exiting the `with` block, `DatabaseSession.__exit__` automatically issues `self.con.rollback()`, ensuring any uncommitted changes are safely discarded (Rollback-by-Default).
-7. The connection is returned to the pool's queue upon leaving the scope (`PGPool.__exit__`).
+7. The connection is returned to the pool's queue upon leaving the scope (`PGPool.__exit__`). With `reset_on_release` (default) `PGPool.release()` first runs `DISCARD ALL` in autocommit mode (restoring the autocommit flag); a failing reset closes the connection instead of pooling it.
 
 ### 3.3 Processes, fork & exit
 - Pools are per process. `os.register_at_fork(after_in_child=...)` empties `PGPool.queues` in a forked child and resets `Configs._lock` (it may have been held by another parent thread). Inherited connections are detached: their socket descriptor is redirected to `os.devnull` before closing, so the child neither uses nor terminates the parent's server sessions.
@@ -102,4 +102,4 @@ graph TD
 | **CRUD Operations** | `insert()`, `update()`, `delete()` | Standard insertion, update, and deletion operations with optional `RETURNING` support. `update()` and `delete()` without filters require `allow_all=True`. |
 | **High-Speed Bulk Ingestion** | `insert_batch()`, `update_batch()`, `upsert_batch()` | Fast batch execution leveraging `COPY FROM STDIN` streaming and atomic `ON CONFLICT DO UPDATE`. |
 | **Stored Functions & Procedures** | `call_func()`, `call_proc()`, `func_all()`, `func_one()`, `func_scalar()`, `func_many()`, `func_list()`, `func_dict()` | Native and secure execution of PostgreSQL stored routines with positional and named arguments. |
-| **Introspection & Utilities** | `exists()` (savepoint-protected inside transactions), `tabledesc()` | Fast row existence checks, schema introspection from system catalogs, and parameter sanitization. |
+| **Introspection & Utilities** | `exists()` (`SELECT EXISTS`), `tabledesc()` (resolved via `regclass`) | Fast row existence checks, schema introspection from system catalogs, and parameter sanitization. |

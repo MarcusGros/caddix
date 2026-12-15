@@ -34,6 +34,7 @@ caddix/
 │   ├── test_crud_operations.py
 │   ├── test_processes.py # per-process pools, fork, spawn, close_all, clean exit
 │   ├── test_functions_procedures.py
+│   ├── test_pool_hygiene.py # DISCARD ALL reset, LIMIT/EXISTS transfer, prepare_threshold, opt-in PgBouncer
 │   ├── test_provocation_edge_cases.py
 │   ├── test_row_factories.py
 │   ├── test_security_penetration.py
@@ -136,7 +137,8 @@ where `set_clause` maps each non-conflict column to `col = EXCLUDED.col`.
 - **`CaddixSessionError`**:
   Raised for logical or usage errors within the session (e.g. a duplicate profile name in `Setup`, `update()`/`delete()` without filters and without `allow_all=True`, missing required keys in batch updates or invalid arguments).
 - **Logging**: `execute()`, `executemany()` and the COPY path of `insert_batch()` log the statement at DEBUG level on the `caddix` logger (guarded by `log.isEnabledFor`). Parameters are only logged when the profile has `verbose=True`.
-- **`exists()`**: Runs under `SAVEPOINT caddix_exists` when the connection is inside a transaction, so an `UndefinedTable` error only rolls back to the savepoint.
+- **`exists()`**: Runs `SELECT EXISTS (...)`. A missing table raises `CaddixError` like any failed statement; there is no savepoint.
+- **Pool hygiene**: `PGPool.release()` runs `DISCARD ALL` when the profile has `reset_on_release=True` (default). Opt-in PgBouncer test: `CADDIX_PGBOUNCER_PORT=<port> uv run pytest Tests/test_pool_hygiene.py`.
 
 ---
 

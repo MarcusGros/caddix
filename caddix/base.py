@@ -10,6 +10,7 @@ from .config import Configs
 from .errors import CaddixError, CaddixSessionError
 from .pool import PGPool
 from .utils import (
+    build_exists_query,
     build_select_query,
     build_insert_query,
     build_update_query,
@@ -347,9 +348,10 @@ class DatabaseSession:
                 merged[col] = val
         return merged
 
-    def _execute_select(self, tablename: str, columns: Sequence[str] | str = ('*',), where=None, **kwargs):
+    def _execute_select(self, tablename: str, columns: Sequence[str] | str = ('*',), where=None, limit=None,
+                        /, **kwargs):
         filters = self._merge_columns(where, kwargs, 'where')
-        query, params = build_select_query(self.con, tablename, columns, **filters)
+        query, params = build_select_query(self.con, tablename, columns, limit, **filters)
         self.execute(query, params)
 
     def select_all(self, tablename: str, columns: Sequence[str] | str = ('*',), where: dict[str, Any] | None = None,
@@ -371,14 +373,14 @@ class DatabaseSession:
                    **kwargs):
         """Select as in ``select_all`` and fetch one row, or None.
 
-        No ordering or SQL LIMIT is added.
+        Adds ``LIMIT 1``, so only one row is transferred. No ordering is added.
         """
-        self._execute_select(tablename, columns, where, **kwargs)
+        self._execute_select(tablename, columns, where, 1, **kwargs)
         return self.fetchone()
 
     def select_scalar(self, tablename: str, column: str, where: dict[str, Any] | None = None, **kwargs):
         """Select ``column`` with ``select_all`` filters; return its first value or None."""
-        self._execute_select(tablename, [column], where, **kwargs)
+        self._execute_select(tablename, [column], where, 1, **kwargs)
         return self.fetchscalar()
 
     def select_many(self, tablename: str, size: int, columns: Sequence[str] | str = ('*',),
@@ -386,11 +388,11 @@ class DatabaseSession:
         """Select as in ``select_all`` and fetch up to ``size`` rows.
 
         :raises CaddixSessionError: If size is None or not positive.
-        No SQL LIMIT or ordering is added.
+        Adds ``LIMIT size``, so at most ``size`` rows are transferred. No ordering is added.
         """
         if size is None or size <= 0:
             raise CaddixSessionError('select_many() requires size > 0')
-        self._execute_select(tablename, columns, where, **kwargs)
+        self._execute_select(tablename, columns, where, size, **kwargs)
         return self.fetchmany(size)
 
     def select_list(self, tablename: str, column: str, where: dict[str, Any] | None = None, **kwargs):
@@ -698,51 +700,33 @@ class DatabaseSession:
     def exists(self, tablename: str, where: dict[str, Any] | None = None, **kwargs) -> bool:
         """Return whether a row matches the ``select_all`` equality filters.
 
-        An undefined table returns False. Inside an open transaction the check
-        runs under a savepoint, so a missing table does not discard earlier
-        uncommitted changes. Other execution errors propagate as ``CaddixError``;
-        after a failed statement the transaction is aborted and ``exists()``
-        raises like every other query until ``rollback()`` is called.
+        Runs ``SELECT EXISTS (...)``: the server stops at the first match and
+        transfers a single boolean.
+
+        :raises CaddixError: If the table does not exist (``orig`` is
+            ``psycopg.errors.UndefinedTable``) or the query fails otherwise. As
+            with any failed statement, the transaction is aborted until ``rollback()``.
         """
         self._require_open()
-        in_txn = self.con.info.transaction_status == TransactionStatus.INTRANS
-        if in_txn:
-            self._savepoint_command("SAVEPOINT caddix_exists")
-        try:
-            self._execute_select(tablename, ('*',), where, **kwargs)
-            found = self.fetchone() is not None
-        except CaddixError as e:
-            if isinstance(getattr(e, 'orig', None), psycopg.errors.UndefinedTable):
-                try:
-                    if in_txn:
-                        self.con.execute("ROLLBACK TO SAVEPOINT caddix_exists")
-                        self.con.execute("RELEASE SAVEPOINT caddix_exists")
-                    elif not self.con.closed and self.con.info.transaction_status != TransactionStatus.IDLE:
-                        self.con.rollback()
-                except psycopg.Error:
-                    pass
-                return False
-            raise
-        if in_txn:
-            self._savepoint_command("RELEASE SAVEPOINT caddix_exists")
-        return found
-
-    def _savepoint_command(self, command: str):
-        try:
-            self.con.execute(command)
-        except psycopg.Error as e:
-            raise CaddixError(e, command, None, verbose=self.cnf.get('verbose', False)) from None
+        filters = self._merge_columns(where, kwargs, 'where')
+        query, params = build_exists_query(self.con, tablename, **filters)
+        self.execute(query, params)
+        return bool(self.fetchscalar())
 
     def tabledesc(self, tablename, asdict=False):
-        """Read PostgreSQL catalog metadata for an ordinary table's columns.
+        """Read PostgreSQL catalog metadata for the columns of a table or view.
 
-        :param tablename: A schema-qualified name, or an unqualified public name.
+        :param tablename: A table name as used by the other methods: schema-qualified,
+            or unqualified and resolved through the ``search_path``. Names are
+            case-sensitive identifiers, as everywhere in caddix.
         :param asdict: Return metadata keyed by column name instead of rows.
         :returns: Dict rows with name, type, length, notnull, primarykey,
             uniquekey, foreignkey and default; or a dict keyed by name with
             those fields except name. Exactly one row per column, in column
-            order; dropped columns are excluded. A missing table yields [] or {}.
-        :raises CaddixError: If the catalog query fails.
+            order; dropped columns are excluded. Tables, partitioned tables,
+            views, materialized views and foreign tables are supported.
+        :raises CaddixError: If the table does not exist (``orig`` is
+            ``psycopg.errors.UndefinedTable``) or the catalog query fails.
         """
         factory = self.cur.row_factory
         try:
@@ -764,14 +748,13 @@ class DatabaseSession:
                        pg_catalog.pg_get_expr(d.adbin, d.adrelid)         AS default
                 FROM pg_catalog.pg_attribute f
                      JOIN pg_catalog.pg_class c ON c.oid = f.attrelid
-                     JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
                      LEFT JOIN pg_catalog.pg_attrdef d ON d.adrelid = c.oid AND d.adnum = f.attnum
-                WHERE c.relkind IN ('r', 'p')
-                  AND n.nspname || '.' || c.relname IN ('public.' || %(tablename)s, %(tablename)s)
+                WHERE c.oid = %(tablename)s::regclass
+                  AND c.relkind IN ('r', 'p', 'v', 'm', 'f')
                   AND f.attnum > 0
                   AND NOT f.attisdropped
                 ORDER BY f.attnum
-                """, tablename=tablename)
+                """, tablename=_sql_table(tablename).as_string(self.con))
             rows = self.fetchall()
         finally:
             self.cur.row_factory = factory
