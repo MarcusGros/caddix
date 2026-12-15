@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [1.2.1] - Unreleased
 
+### Changed
+- `Setup` with an already registered name and identical settings is now a no-op (fixes start via `python main.py` + `uvicorn.run("main:app")`, reload and per-app startup hooks); different settings still raise and the error names the differing parameters.
+
 ### Documentation
 - `exists()` in an aborted transaction raises until `rollback()`; `tabledesc()` returns `[]`/`{}` for a missing table.
 

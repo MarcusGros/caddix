@@ -67,7 +67,7 @@ caddix.Setup(
 - `pre_ping` *(bool, optional)*: Test each pooled connection with `SELECT 1` before handing it out; a connection closed by the server is replaced. One extra round trip per session. Default: `False`.
 
 ### Registration rules:
-- Each `name` can be registered only once. A second `Setup` call with an existing name raises `CaddixSessionError`, even with identical settings, because each profile owns exactly one connection pool.
+- Each `name` keeps the settings of its first registration and owns exactly one connection pool. A second `Setup` call with an existing name and identical settings does nothing; with different settings it raises `CaddixSessionError` listing the differing parameter names (values, e.g. passwords, are never shown).
 - `Setup()` without any arguments registers nothing and only gives read access (see below). Passing settings without `databasename` raises `CaddixSessionError`.
 - A `Setup` instance supports read access to all profiles (`setup['name']`, `'name' in setup`, `len(setup)`, `setup.get('name')`). Item assignment (`setup['name'] = {...}`) raises `CaddixSessionError`.
 - `Setup.configs` is a read-only view of all profiles, and each profile in it is read-only too. Writes raise `TypeError` (assignment) or `AttributeError` (`pop`, `update`, ...).

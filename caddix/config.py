@@ -2,7 +2,7 @@ import inspect
 import threading
 from types import MappingProxyType
 
-from psycopg.conninfo import make_conninfo
+from psycopg.conninfo import conninfo_to_dict, make_conninfo
 from psycopg.rows import dict_row
 
 from .errors import CaddixSessionError
@@ -12,8 +12,11 @@ class Configs:
     """Register a PostgreSQL connection profile (exported as ``caddix.Setup``).
 
     Profiles are stored by name and used by :class:`caddix.DatabaseSession`.
-    Each name can be registered only once; its connection pool belongs to
-    that single registration. No connection is opened during registration.
+    Each name keeps the settings of its first registration and owns one
+    connection pool. Registering the same name again with identical settings
+    does nothing, so code that runs twice (a module imported twice, a startup
+    hook run per app instance) is safe; different settings raise.
+    No connection is opened during registration.
     ``Setup()`` without any arguments registers nothing and only gives read
     access to the profiles; passing settings without ``databasename`` raises.
 
@@ -41,8 +44,8 @@ class Configs:
     :param pre_ping: If true, test each pooled connection with ``SELECT 1`` before
         handing it out and replace it if the server has closed it. Costs one round
         trip per session; default False.
-    :raises CaddixSessionError: If a profile with this name is already registered,
-        or if settings are given without ``databasename``.
+    :raises CaddixSessionError: If a profile with this name is already registered
+        with different settings, or if settings are given without ``databasename``.
     :ivar configs: Read-only view of the profile names and their connection
         settings; each profile is read-only as well. Profiles can only be added
         through ``Setup(...)``.
@@ -68,32 +71,50 @@ class Configs:
 
         if cursor_factory is not None:
             default_rowfactory = cursor_factory
+        profile = {
+            'dbname': databasename,
+            'user': username,
+            'dsn': make_conninfo(
+                dbname=databasename,
+                user=username,
+                password=password,
+                host=hostname,
+                port=port,
+                connect_timeout=connect_timeout,
+                application_name=application_name,
+                client_encoding=client_encoding,
+                options=options
+            ),
+            'ttl': ttl,
+            'default_rowfactory': default_rowfactory,
+            'max_connections': max_connections,
+            'verbose': verbose,
+            'pre_ping': pre_ping
+        }
         with self._lock:
-            if name in self._configs:
-                raise CaddixSessionError(
-                    f"Database configuration '{name}' is already registered. "
-                    f"Each profile name can be registered only once; use a different name."
-                )
-            self._configs[name] = MappingProxyType({
-                'dbname': databasename,
-                'user': username,
-                'dsn': make_conninfo(
-                    dbname=databasename,
-                    user=username,
-                    password=password,
-                    host=hostname,
-                    port=port,
-                    connect_timeout=connect_timeout,
-                    application_name=application_name,
-                    client_encoding=client_encoding,
-                    options=options
-                ),
-                'ttl': ttl,
-                'default_rowfactory': default_rowfactory,
-                'max_connections': max_connections,
-                'verbose': verbose,
-                'pre_ping': pre_ping
-            })
+            existing = self._configs.get(name)
+            if existing is None:
+                self._configs[name] = MappingProxyType(profile)
+                return
+        changed = self._changed_settings(existing, profile)
+        if changed:
+            raise CaddixSessionError(
+                f"Database configuration '{name}' is already registered with different settings "
+                f"({', '.join(changed)}). A profile name keeps the settings of its first registration "
+                f"and its connection pool; register other settings under a different name."
+            )
+
+    # Profile/DSN keys -> Setup parameter names, for error messages (values are never shown).
+    _PARAM_NAMES = {'dbname': 'databasename', 'user': 'username', 'host': 'hostname',
+                    'default_rowfactory': 'default_rowfactory/cursor_factory'}
+
+    @classmethod
+    def _changed_settings(cls, old, new):
+        """Return the Setup parameter names whose values differ between two profiles."""
+        old_dsn, new_dsn = conninfo_to_dict(old['dsn']), conninfo_to_dict(new['dsn'])
+        keys = [key for key in sorted(old_dsn.keys() | new_dsn.keys()) if old_dsn.get(key) != new_dsn.get(key)]
+        keys += [key for key in new if key not in ('dsn', 'dbname', 'user') and old.get(key) != new[key]]
+        return [cls._PARAM_NAMES.get(key, key) for key in keys]
 
     def __getitem__(self, item):
         return self.configs[item]
@@ -101,7 +122,7 @@ class Configs:
     def __setitem__(self, key, value):
         raise CaddixSessionError(
             f"Database configuration '{key}' cannot be assigned directly. "
-            f"Register profiles with caddix.Setup(...); each name can be registered only once."
+            f"Register profiles with caddix.Setup(...)."
         )
 
     def __contains__(self, item):

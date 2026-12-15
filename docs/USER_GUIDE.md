@@ -17,6 +17,7 @@ This guide provides a comprehensive, practical walkthrough of **Caddix**, coveri
    - [Explicit / Non-Context Usage](#explicit--non-context-usage)
    - [Transaction Lifetime](#transaction-lifetime)
    - [Isolation Level and Session Settings](#isolation-level-and-session-settings)
+   - [Web Frameworks & Repeated Setup](#web-frameworks--repeated-setup)
    - [Threading](#threading)
 4. [Executing Raw SQL Queries](#4-executing-raw-sql-queries)
    - [Parameterized Execution (`execute`, `executemany`)](#parameterized-execution-execute-executemany)
@@ -163,11 +164,7 @@ Caddix manages connections via a thread-safe `queue.Queue` backed pool.
       raw_conn.close()
   ```
   Creating a `PGPool` checks out a pooled connection; the `with` block returns it.
-- **One Pool per Profile**: Each profile name owns exactly one pool, so a name can be registered with `Setup` only once. A second `Setup` call with an existing name raises `CaddixSessionError`, and so does assigning a profile directly via `Setup()['name'] = {...}`. `Setup.configs` and every profile in it are read-only. If code can run more than once (e.g. a notebook cell), guard it:
-  ```python
-  if 'reporting' not in caddix.Setup.configs:
-      caddix.Setup(databasename='reports', name='reporting')
-  ```
+- **One Pool per Profile**: Each profile name owns exactly one pool and keeps the settings of its first registration. Calling `Setup` again with the same name and **identical** settings does nothing, so code that runs more than once is safe (see [Web Frameworks & Repeated Setup](#web-frameworks--repeated-setup)). A second `Setup` with the same name but **different** settings raises `CaddixSessionError` naming the differing parameters (never their values); register other settings under another name. Assigning a profile directly via `Setup()['name'] = {...}` raises too. `Setup.configs` and every profile in it are read-only.
 
 ---
 
@@ -246,6 +243,39 @@ Caddix uses the server default isolation level (normally `READ COMMITTED`) unles
 Avoid plain `SET ...` and `db.con.isolation_level = ...` in pooled sessions, because they stay active on the connection after it returns to the pool.
 
 How deadlocks, serialization failures and timeouts surface is shown in [Concurrency Errors](#concurrency-errors-deadlocks-serialization-timeouts).
+
+### Web Frameworks & Repeated Setup
+
+Some setups run the code that calls `caddix.Setup(...)` more than once in the same process:
+
+- `python main.py` where `main.py` calls `uvicorn.run("main:app")`: the file runs once as `__main__` and again when uvicorn imports `main` (with `reload=True` in the worker process as well).
+- Startup or lifespan hooks (Litestar `on_startup`, FastAPI/Starlette `lifespan`) run once per app instance, e.g. for every `TestClient` in a test suite.
+- Notebook cells that are run again, or a module importable under two names (`src.app.db` and `app.db`).
+
+With identical settings this is harmless: the profile and its pool are kept. Register profiles in one place, at module level or in a startup hook:
+
+```python
+# db.py
+import caddix
+
+caddix.Setup(databasename='shop', username='app', password='secret', hostname='db', name='default')
+```
+
+```python
+# app.py
+from litestar import Litestar, get
+import caddix
+import db  # registers the profile
+
+@get("/users", sync_to_thread=True)  # caddix is blocking: run the handler in a worker thread
+def list_users() -> list[dict]:
+    with caddix.DatabaseSession() as session:
+        return session.select_all('users')
+
+app = Litestar([list_users])
+```
+
+Separate worker processes (`uvicorn --workers`, `litestar run --wc`, gunicorn) each register their own profile and pool. If settings legitimately differ (e.g. read from an environment that changed), the second `Setup` raises; use a different profile name for the other settings.
 
 ### Threading
 

@@ -62,7 +62,7 @@ graph TD
 1. The application invokes `caddix.Setup(...)`.
 2. A libpq key/value connection string (`dbname=... user=... host=... port=... connect_timeout=... application_name=...`) is built with `psycopg.conninfo.make_conninfo` and stored with the other options in the class-level registry `Configs.configs[name]`. Idle connection queues live in the class-level mapping `PGPool.queues`.
 3. Multiple distinct configurations (e.g. `'default'`, `'analytics'`, `'replica'`) can be registered simultaneously.
-4. Each name can be registered only once (guarded by a lock); a second `Setup` with the same name raises `CaddixSessionError`. This keeps exactly one pool per registration.
+4. Each name is registered once (guarded by a lock) and keeps its first settings, so there is exactly one pool per name. A second `Setup` with the same name and identical settings is a no-op (safe for modules imported twice or startup hooks run per app instance); different settings raise `CaddixSessionError`.
 
 ### 3.2 Session Lifecycle (`caddix.DatabaseSession`)
 1. `with caddix.DatabaseSession(configname='default') as db:`

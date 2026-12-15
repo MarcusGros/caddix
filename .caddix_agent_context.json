@@ -5,7 +5,7 @@
   "guidelines_and_rules": {
     "no_pokemon_exceptions": "STRICTLY FORBIDDEN: Never catch broad exceptions ('except Exception:', 'except (psycopg.Error, Exception):', catch-them-all). Always catch explicit, narrow exception types (e.g. psycopg.Error, queue.Empty, queue.Full).",
     "default_verbose": "verbose must default to False. Parameters are only logged or put into error messages when verbose=True.",
-    "one_setup_per_name": "A profile name can be registered via Setup only once; a second Setup with the same name and direct item assignment (Setup()[name] = ...) raise CaddixSessionError.",
+    "one_setup_per_name": "A profile name keeps its first registration (one pool per name). A second Setup with the same name and identical settings is a no-op; different settings and direct item assignment (Setup()[name] = ...) raise CaddixSessionError.",
     "underscore_rule": "Only keyword arguments lose one leading underscore; dicts (values=, where=, batch rows) are used verbatim.",
     "destructive_safety": "update() and delete() without where kwargs require allow_all=True.",
     "sql_building": "Build SQL only with psycopg.sql.Identifier and named placeholders; never format identifiers or values into strings.",

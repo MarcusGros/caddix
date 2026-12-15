@@ -1,3 +1,6 @@
+import os
+import runpy
+import tempfile
 import time
 import threading
 import unittest
@@ -199,23 +202,71 @@ class TestConfigAndPool(unittest.TestCase):
         self.assertLess(len(set(all_pids)), 160)
         self.assertLessEqual(PGPool.queues['pool_thread_test'].qsize(), 4)
 
-    def test_duplicate_profile_name_is_rejected(self):
-        fresh_setup(name='dup_profile', databasename='caddix', hostname='localhost',
-                    username='caddix', password='caddix', max_connections=2)
-        with caddix.DatabaseSession('dup_profile') as db:
+    def test_same_name_identical_settings_is_accepted(self):
+        settings = dict(name='dup_same', databasename='caddix', hostname='localhost',
+                        username='caddix', password='caddix', max_connections=2)
+        fresh_setup(**settings)
+        profile = Configs.configs['dup_same']
+        with caddix.DatabaseSession('dup_same') as db:
             pooled = db.con
 
-        # Same name again, whether with identical or different settings, is refused
-        for kwargs in ({'max_connections': 2}, {'max_connections': 5}):
-            with self.assertRaises(caddix.CaddixSessionError) as ctx:
-                caddix.Setup(name='dup_profile', databasename='caddix', hostname='localhost',
-                             username='caddix', password='caddix', **kwargs)
-            self.assertIn('already registered', str(ctx.exception))
+        # Code that runs twice (module imported twice, startup hook per app) registers again: no-op
+        caddix.Setup(**settings)
+        caddix.Setup(**dict(settings, cursor_factory=dict_row))  # same effective row factory
+        self.assertIs(Configs.configs['dup_same'], profile)
+        with caddix.DatabaseSession('dup_same') as db:
+            self.assertIs(db.con, pooled)
+
+    def test_same_name_different_settings_is_rejected(self):
+        settings = dict(name='dup_diff', databasename='caddix', hostname='localhost',
+                        username='caddix', password='caddix', max_connections=2)
+        fresh_setup(**settings)
+        profile = Configs.configs['dup_diff']
+        with caddix.DatabaseSession('dup_diff') as db:
+            pooled = db.con
+
+        cases = [({'max_connections': 5}, ['max_connections']),
+                 ({'hostname': '127.0.0.1', 'port': 5433}, ['hostname', 'port']),
+                 ({'password': 'top-secret-pw'}, ['password']),
+                 ({'options': '-c statement_timeout=1000'}, ['options']),
+                 ({'cursor_factory': tuple_row}, ['default_rowfactory/cursor_factory'])]
+        for changes, expected in cases:
+            with self.subTest(changes=changes):
+                with self.assertRaises(caddix.CaddixSessionError) as ctx:
+                    caddix.Setup(**dict(settings, **changes))
+                message = str(ctx.exception)
+                self.assertIn("'dup_diff' is already registered with different settings", message)
+                self.assertIn(f"({', '.join(expected)})", message)
+                self.assertNotIn('top-secret-pw', message)
 
         # Original profile and its open pooled connection stay untouched
-        self.assertEqual(Configs.configs['dup_profile']['max_connections'], 2)
-        with caddix.DatabaseSession('dup_profile') as db:
+        self.assertIs(Configs.configs['dup_diff'], profile)
+        with caddix.DatabaseSession('dup_diff') as db:
             self.assertIs(db.con, pooled)
+
+    def test_concurrent_identical_setup_registers_once(self):
+        settings = dict(name='dup_threads', databasename='caddix', hostname='localhost',
+                        username='caddix', password='caddix')
+        Configs._configs.pop('dup_threads', None)
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            futures = [pool.submit(caddix.Setup, **settings) for _ in range(32)]
+            for future in futures:
+                future.result()
+        self.assertEqual(Configs.configs['dup_threads']['dbname'], 'caddix')
+
+    def test_module_imported_twice_registers_once(self):
+        # `python main.py` that calls uvicorn.run("main:app") runs main.py as __main__ and again as main
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, 'app_main.py')
+            with open(path, 'w') as f:
+                f.write("import caddix\n"
+                        "caddix.Setup(name='dup_import', databasename='caddix', hostname='localhost',\n"
+                        "             username='caddix', password='caddix')\n")
+            Configs._configs.pop('dup_import', None)
+            runpy.run_path(path, run_name='__main__')
+            runpy.run_path(path, run_name='app_main')
+        with caddix.DatabaseSession('dup_import') as db:
+            self.assertEqual(db.execute_fetchscalar("SELECT 1"), 1)
 
     def test_setup_without_databasename(self):
         before = dict(Configs.configs)

@@ -302,7 +302,7 @@ uv build
 4. **Narrow Exceptions Only**:
    Never catch `Exception` or other broad types. Catch explicit types such as `psycopg.Error`, `queue.Empty` or `queue.Full`.
 5. **One Registration per Profile Name**:
-   `Setup` refuses an already registered name. Tests register profiles through `Tests/testhelpers.py::fresh_setup`, which removes an earlier registration from the private `Configs._configs` and closes its idle connections first; never use that pattern in library code.
+   `Setup` keeps the first registration of a name: identical settings again are a no-op, different settings raise. Tests register profiles through `Tests/testhelpers.py::fresh_setup`, which removes an earlier registration from the private `Configs._configs` and closes its idle connections first; never use that pattern in library code.
 6. **Destructive Defaults**:
    Operations that can affect a whole table without filters (`update()`, `delete()`) must require `allow_all=True`.
 7. **Code Consistency**:
