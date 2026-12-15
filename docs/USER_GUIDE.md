@@ -18,6 +18,7 @@ This guide provides a comprehensive, practical walkthrough of **Caddix**, coveri
    - [Transaction Lifetime](#transaction-lifetime)
    - [Isolation Level and Session Settings](#isolation-level-and-session-settings)
    - [Web Frameworks & Repeated Setup](#web-frameworks--repeated-setup)
+   - [Processes & fork](#processes--fork)
    - [Threading](#threading)
 4. [Executing Raw SQL Queries](#4-executing-raw-sql-queries)
    - [Parameterized Execution (`execute`, `executemany`)](#parameterized-execution-execute-executemany)
@@ -164,6 +165,7 @@ Caddix manages connections via a thread-safe `queue.Queue` backed pool.
       raw_conn.close()
   ```
   Creating a `PGPool` checks out a pooled connection; the `with` block returns it.
+- **Closing Idle Connections**: `caddix.PGPool.close_all()` closes the idle connections of all profiles, `close_all('name')` those of one profile, and returns how many were closed. Connections used by an open session are not affected; they return to the pool when the session ends, and the pool refills on demand. It runs automatically when the interpreter exits, so pooled connections end cleanly. Call it yourself in a framework shutdown hook if you want to close them earlier, e.g. Litestar `on_shutdown=[lambda: caddix.PGPool.close_all()]`. Wrap it in a `lambda`: Litestar passes the app object to hooks that accept an argument, which `close_all` would take as a profile name.
 - **One Pool per Profile**: Each profile name owns exactly one pool and keeps the settings of its first registration. Calling `Setup` again with the same name and **identical** settings does nothing, so code that runs more than once is safe (see [Web Frameworks & Repeated Setup](#web-frameworks--repeated-setup)). A second `Setup` with the same name but **different** settings raises `CaddixSessionError` naming the differing parameters (never their values); register other settings under another name. Assigning a profile directly via `Setup()['name'] = {...}` raises too. `Setup.configs` and every profile in it are read-only.
 
 ---
@@ -275,7 +277,15 @@ def list_users() -> list[dict]:
 app = Litestar([list_users])
 ```
 
-Separate worker processes (`uvicorn --workers`, `litestar run --wc`, gunicorn) each register their own profile and pool. If settings legitimately differ (e.g. read from an environment that changed), the second `Setup` raises; use a different profile name for the other settings.
+Worker processes each have their own pool, whether they import the app themselves (`uvicorn --workers`, `litestar run --wc`) or are forked from a preloaded parent (gunicorn `--preload`, see [Processes & fork](#processes--fork)). If settings legitimately differ (e.g. read from an environment that changed), the second `Setup` raises; use a different profile name for the other settings.
+
+### Processes & fork
+
+Each process has its own pool. A process started with `fork()` (gunicorn `--preload`, Celery prefork workers, `multiprocessing` with the `fork` start method, `os.fork()`) starts with empty pools and opens its own connections. Connections inherited from the parent are never used by the child, and dropping them never ends the parent's server sessions.
+
+- A `DatabaseSession` opened before the fork belongs to the parent. In the child, using it raises `CaddixSessionError`; `close()` in the child only drops it and never rolls back the parent's transaction. Open a new session in the child.
+- Profiles registered before the fork are inherited and can be used directly. Registering the same profile again in the child (identical settings) is harmless.
+- Processes started with `spawn` or `forkserver` (`uvicorn --workers`, `litestar run --wc`, Windows, macOS default) import everything fresh and are not affected.
 
 ### Threading
 

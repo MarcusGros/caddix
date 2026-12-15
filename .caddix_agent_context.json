@@ -10,7 +10,9 @@
     "destructive_safety": "update() and delete() without where kwargs require allow_all=True.",
     "sql_building": "Build SQL only with psycopg.sql.Identifier and named placeholders; never format identifiers or values into strings.",
     "row_factory_hygiene": "Methods that change cur.row_factory must restore it in a finally block.",
-    "documentation": "New public DatabaseSession methods must be documented in docs/USER_GUIDE.md, docs/API_REFERENCE.md and CHANGELOG.md."
+    "documentation": "New public DatabaseSession methods must be documented in docs/USER_GUIDE.md, docs/API_REFERENCE.md and CHANGELOG.md.",
+    "per_process_pools": "Pools are per process: after fork() the child gets empty PGPool.queues (os.register_at_fork) and detaches inherited connections (fd -> os.devnull, then close) without touching the parent's server sessions. PGPool/DatabaseSession remember their pid; a session used in another process raises CaddixSessionError and its close() skips rollback. Never use or close an inherited connection normally.",
+    "close_all": "PGPool.close_all(configname=None) closes idle pooled connections (returns count); registered with atexit. In Litestar use on_shutdown=[lambda: caddix.PGPool.close_all()] (Litestar passes the app to hooks with a parameter)."
   },
   "modules": {
     "caddix": {

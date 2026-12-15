@@ -1,4 +1,7 @@
+import atexit
+import os
 import queue
+import threading
 import time
 
 import psycopg
@@ -22,6 +25,11 @@ class PGPool:
     ``pre_ping=True`` in the profile, each candidate is also tested with
     ``SELECT 1``. If no usable idle connection is left, a new one is opened.
 
+    Each process has its own idle queues: after ``fork()`` the child starts
+    with empty queues, and connections inherited from the parent are never
+    used or terminated by the child. Idle connections are closed at
+    interpreter exit (see :meth:`close_all`).
+
     :param configname: Registered profile name.
     :raises CaddixSessionError: If the profile is not registered.
     :raises psycopg.Error: If opening a new connection fails; errors are not wrapped.
@@ -41,6 +49,7 @@ class PGPool:
 
     def __init__(self, configname='default'):
         self.configname = configname
+        self.pid = os.getpid()
         if configname not in Configs.configs:
             raise CaddixSessionError(
                 f"Database configuration '{configname}' not found. Please register it via caddix.Setup(...) first."
@@ -107,10 +116,16 @@ class PGPool:
     def release(self, con, expire):
         """Return a usable connection to the idle queue, or close it if the queue is full.
 
+        A connection acquired in another process (before a fork) is not pooled;
+        only this process's handle is dropped, the server session is untouched.
+
         :param con: Connection to return; closed or broken connections are ignored.
         :param expire: Expiry timestamp assigned when the connection was created.
         """
         if con is None or con.closed or getattr(con, 'broken', False):
+            return
+        if os.getpid() != self.pid:
+            _detach(con)
             return
         try:
             self.queue.put_nowait((con, expire))
@@ -120,6 +135,72 @@ class PGPool:
             except psycopg.Error:
                 pass
 
+    @classmethod
+    def close_all(cls, configname=None):
+        """Close the idle pooled connections of one profile, or of all profiles.
+
+        Connections currently used by a session are not affected; they return to
+        the pool when their session ends. Runs automatically at interpreter exit.
+
+        :param configname: Profile name, or None for all profiles.
+        :returns: Number of connections closed.
+        :raises CaddixSessionError: If ``configname`` is not registered.
+        """
+        if configname is not None and configname not in Configs.configs:
+            raise CaddixSessionError(f"Database configuration '{configname}' not found.")
+        names = list(cls.queues) if configname is None else [configname]
+        closed = 0
+        for name in names:
+            idle = cls.queues.get(name)
+            while idle is not None:
+                try:
+                    con, _ = idle.get_nowait()
+                except queue.Empty:
+                    break
+                if not con.closed:
+                    try:
+                        con.close()
+                    except psycopg.Error:
+                        pass
+                    closed += 1
+        return closed
+
+    @classmethod
+    def _after_fork_in_child(cls):
+        """Give a forked child its own empty pools and drop the inherited connections."""
+        inherited = list(cls.queues.values())
+        cls.queues.clear()
+        # A lock held by another parent thread at fork time would stay locked forever in the child
+        Configs._lock = threading.Lock()
+        for idle in inherited:
+            # Read the deque directly: the queue's own mutex may have been held at fork time
+            for con, _ in list(idle.queue):
+                _detach(con)
+
     def single_connect(self):
         """Open an independent, unpooled connection; the caller must close it."""
         return psycopg.connect(conninfo=Configs.configs[self.configname]['dsn'])
+
+
+def _detach(con):
+    """Close this process's handle of a connection inherited through fork.
+
+    The socket descriptor is first redirected to os.devnull, so closing sends
+    nothing to the server and the parent's session stays intact.
+    """
+    if con.closed:
+        return
+    try:
+        devnull = os.open(os.devnull, os.O_RDWR)
+        try:
+            os.dup2(devnull, con.fileno())
+        finally:
+            os.close(devnull)
+        con.close()
+    except (OSError, psycopg.Error):
+        pass
+
+
+atexit.register(PGPool.close_all)
+if hasattr(os, 'register_at_fork'):
+    os.register_at_fork(after_in_child=PGPool._after_fork_in_child)

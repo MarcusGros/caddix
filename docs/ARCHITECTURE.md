@@ -78,7 +78,12 @@ graph TD
    - When exiting the `with` block, `DatabaseSession.__exit__` automatically issues `self.con.rollback()`, ensuring any uncommitted changes are safely discarded (Rollback-by-Default).
 7. The connection is returned to the pool's queue upon leaving the scope (`PGPool.__exit__`).
 
-### 3.3 Query Security & Parameter Sanitization
+### 3.3 Processes, fork & exit
+- Pools are per process. `os.register_at_fork(after_in_child=...)` empties `PGPool.queues` in a forked child and resets `Configs._lock` (it may have been held by another parent thread). Inherited connections are detached: their socket descriptor is redirected to `os.devnull` before closing, so the child neither uses nor terminates the parent's server sessions.
+- `PGPool` and `DatabaseSession` remember the process id they were created in. `release()` in another process detaches instead of pooling; a session used in another process raises `CaddixSessionError`, and its `close()` skips the rollback.
+- `atexit` runs `PGPool.close_all()`, closing idle connections cleanly at interpreter exit.
+
+### 3.4 Query Security & Parameter Sanitization
 1. Python reserved keywords (e.g., `from`, `class`, `type`) can be passed with a leading underscore (e.g., `_from='user@example.com'`).
 2. `DatabaseSession._strip_underscore` strips the leading underscore, producing the proper column name `from`. This applies only to keyword arguments; `values=`, `where=` and batch row dicts are used verbatim, so real columns such as `_intern` can be addressed.
 3. `build_select_query` wraps table and column names in `psycopg.sql.Identifier` and uses numbered placeholders (`%(w0)s`, `%(w1)s`) for values, guaranteeing protection against SQL injection.

@@ -91,9 +91,10 @@ An unknown profile name raises `CaddixSessionError`, as in `DatabaseSession`.
 - `con`: The active `psycopg.Connection` instance.
 - `expire`: Timestamp (`time.time()`) when the connection expires.
 - `single_connect()`: Creates and returns a new unpooled standalone connection. The caller must close it.
-- `release(con, expire)`: Returns a connection to the idle queue; closes it instead if the queue is full.
+- `release(con, expire)`: Returns a connection to the idle queue; closes it instead if the queue is full. A connection acquired in another process (before a fork) is not pooled; only this process's handle is dropped.
+- `PGPool.close_all(configname=None) -> int` *(classmethod)*: Closes the idle connections of one profile, or of all profiles if `configname` is None, and returns how many were closed. Connections in use are not affected. An unregistered `configname` raises `CaddixSessionError`. Called automatically at interpreter exit.
 - Context Manager (`__enter__` / `__exit__`): Automatically checks in connection back into the queue upon exiting the block.
-- `PGPool.queues`: Class-level mapping of profile names to idle-connection queues, one per registered profile.
+- `PGPool.queues`: Class-level mapping of profile names to idle-connection queues, one per registered profile. Per process: a child created by `fork()` starts with empty queues and never uses or terminates connections inherited from its parent. A `DatabaseSession` used in a process other than the one that opened it raises `CaddixSessionError`.
 
 ---
 

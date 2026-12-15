@@ -7,11 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [1.2.1] - Unreleased
 
+### Added
+- `PGPool.close_all()` closes idle pooled connections; also runs at interpreter exit.
+
+### Fixed
+- Each process now uses its own connection pool, also after `fork()`. A session opened before a fork cannot be used in the child.
+
 ### Changed
-- `Setup` with an already registered name and identical settings is now a no-op (fixes start via `python main.py` + `uvicorn.run("main:app")`, reload and per-app startup hooks); different settings still raise and the error names the differing parameters.
+- `Setup` with an already registered name and identical settings is a no-op; different settings still raise.
 
 ### Documentation
-- `exists()` in an aborted transaction raises until `rollback()`; `tabledesc()` returns `[]`/`{}` for a missing table.
+- `exists()` in an aborted transaction and `tabledesc()` for a missing table.
 
 ## [1.2.0] - 2026-12-02
 

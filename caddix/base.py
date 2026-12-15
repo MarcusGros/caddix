@@ -1,4 +1,5 @@
 import logging
+import os
 from typing import Any, Sequence
 
 import psycopg
@@ -59,6 +60,7 @@ class DatabaseSession:
         if cursor_factory:
             self.cursor_factory = cursor_factory
 
+        self._pid = os.getpid()
         self.pool = PGPool(configname)
         self.con = self.pool.con
         self.cur = self.con.cursor()
@@ -77,16 +79,19 @@ class DatabaseSession:
         Psycopg errors during cursor close or rollback are suppressed. Repeated
         calls do nothing. Afterwards the session no longer references the
         connection, because the pool may hand it to another session; further
-        use raises ``CaddixSessionError``.
+        use raises ``CaddixSessionError``. In a process forked from the one that
+        opened the session nothing is rolled back; only the inherited handle is dropped.
         """
-        if hasattr(self, 'cur') and self.cur is not None and not self.cur.closed:
+        # Opened in another process (before a fork): never talk to the server from here
+        foreign = getattr(self, '_pid', None) != os.getpid()
+        if hasattr(self, 'cur') and self.cur is not None and not self.cur.closed and not foreign:
             try:
                 self.cur.close()
             except psycopg.Error:
                 pass
         if hasattr(self, 'con') and self.con is not None:
             try:
-                if not self.con.closed:
+                if not self.con.closed and not foreign:
                     self.con.rollback()
             except psycopg.Error:
                 pass
@@ -98,6 +103,11 @@ class DatabaseSession:
     def _require_open(self):
         if getattr(self, 'con', None) is None:
             raise CaddixSessionError('The session is closed; open a new DatabaseSession.')
+        if self._pid != os.getpid():
+            raise CaddixSessionError(
+                'The session was opened in another process (before a fork) and cannot be used here; '
+                'open a new DatabaseSession in this process.'
+            )
 
     @staticmethod
     def _strip_underscore(kwargs):

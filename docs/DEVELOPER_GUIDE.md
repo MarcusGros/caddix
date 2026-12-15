@@ -32,6 +32,7 @@ caddix/
 │   ├── test_batch_bulk.py
 │   ├── test_config_pool.py
 │   ├── test_crud_operations.py
+│   ├── test_processes.py # per-process pools, fork, spawn, close_all, clean exit
 │   ├── test_functions_procedures.py
 │   ├── test_provocation_edge_cases.py
 │   ├── test_row_factories.py
@@ -223,8 +224,24 @@ on both Python versions; 18 of 19 checks passed. Source: GitHub issue #7.
 | Wrong port, `hostname="127.0.0.1"`, `connect_timeout=3` | ✅ `ConnectionTimeout` after 3.0 s |
 | Wrong port, `hostname="localhost"`, `connect_timeout=3` | ✅ `ConnectionTimeout` after 6.0 s (both `::1` and `127.0.0.1` tried) |
 
-The automated test suite has not been run on Windows. See the Windows notes in
+The automated test suite has not been run on real Windows. See the Windows notes in
 the user guide for the `localhost` timeout and console encoding.
+
+### Windows emulation with Wine (version 1.2.1)
+
+The suite was run with the official Windows embeddable Python 3.12.10 and the Windows
+wheels of psycopg 3.3.10 (`binary`) under Wine 9.0 on Linux, against the local
+PostgreSQL 17: 145 passed, fork-only tests skipped; also with `PGSSLMODE=disable` and
+`CADDIX_STRESS=1`. Additional checks: `spawn` worker chaos test (threads, workers killed
+with `terminate()`, random `close_all()`) and Litestar under `uvicorn.run("main:app",
+workers=2)` started via `python main.py` (2,000 requests, all correct, clean shutdown).
+Wine is not real Windows; treat this as a smoke test. Setup: unpack the embeddable zip,
+install wheels with `uv pip install --target <py>/Lib/site-packages --python-platform
+x86_64-pc-windows-msvc --python-version 3.12 "psycopg[binary]" pytest`, add
+`Lib\site-packages`, the repository and `Tests` (as `Z:\...` paths) plus `import site` to
+`python312._pth`, then run `wine <py>/python.exe -m pytest -p no:cacheprovider Tests`.
+Wine prints "unrecognized win32 error code: 127" on SSL connections, also without
+caddix; it is harmless.
 
 ### Writing tests
 
