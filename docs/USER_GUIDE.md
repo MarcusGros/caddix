@@ -723,7 +723,7 @@ For a single transaction, `SET LOCAL ...` is the cleanest choice.
 Opening a database connection takes time. Caddix therefore keeps connections open in a **pool** and reuses them:
 
 1. A session takes an idle connection from the pool, or opens a new one if none is available. It never waits.
-2. When the session ends, it rolls back what was not committed, cleans the connection (`DISCARD ALL`, see `reset_on_release`) and puts it back.
+2. When the session ends, it rolls back what was not committed, cleans the connection (see `reset_on_release`) and puts it back.
 3. The next session reuses it.
 
 There is one pool per profile and per process.
@@ -733,7 +733,7 @@ There is one pool per profile and per process.
 | `max_connections` | How many **idle** connections are kept. Extra connections are closed when returned. |
 | `ttl` | Maximum age of a connection in seconds, counted from when it was opened. Older connections are replaced the next time they are taken from the pool. It is not an idle timeout. |
 | `pre_ping` | Test each pooled connection with `SELECT 1` before use. Costs one round trip per session. |
-| `reset_on_release` | Clean each connection with `DISCARD ALL` before reuse. Costs one round trip per session; `False` skips it. |
+| `reset_on_release` | Clean each connection before reuse: settings, role, temporary tables, advisory locks, `LISTEN` and open cursors are reset. Costs one round trip per session; `False` skips it. |
 
 > [!WARNING]
 > `max_connections` does **not** limit how many connections are open at the same time. With 200 parallel sessions, Caddix opens 200 connections. If that exceeds the server's limit, new sessions fail with `CaddixError` ("too many clients"). Limit parallelism in your application (e.g. the size of a thread pool) or put PgBouncer in front of the database.

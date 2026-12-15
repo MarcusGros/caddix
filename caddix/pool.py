@@ -25,7 +25,7 @@ class PGPool:
     ``pre_ping=True`` in the profile, each candidate is also tested with
     ``SELECT 1``. If no usable idle connection is left, a new one is opened.
     With ``reset_on_release`` (default) a returned connection is cleaned with
-    ``DISCARD ALL`` before it is pooled again.
+    the parts of ``DISCARD ALL`` except ``DEALLOCATE ALL`` before it is pooled again.
 
     Each process has its own idle queues: after ``fork()`` the child starts
     with empty queues, and connections inherited from the parent are never
@@ -207,12 +207,21 @@ def _close(con):
         pass
 
 
-def _reset(con):
-    """Clear all session state with DISCARD ALL; close the connection and return False on failure.
+# DISCARD ALL without DEALLOCATE ALL (see the PostgreSQL docs of DISCARD). Prepared
+# statements belong to psycopg's statement cache and must stay: psycopg only notices
+# a DISCARD ALL the first time it sees one on a connection, and rollback() does not
+# clear its cache when no transaction is open, so DEALLOCATE ALL would leave psycopg
+# using prepared statements that no longer exist on the server.
+_RESET_SQL = ("CLOSE ALL; SET SESSION AUTHORIZATION DEFAULT; RESET ALL; UNLISTEN *; "
+              "SELECT pg_advisory_unlock_all(); DISCARD PLANS; DISCARD TEMP; DISCARD SEQUENCES")
 
-    DISCARD ALL cannot run inside a transaction block, so it runs in autocommit
-    mode; the connection's autocommit setting is restored afterwards. Psycopg
-    drops its own prepared statement cache when it sees DISCARD ALL.
+
+def _reset(con):
+    """Clear the session state of a connection; close it and return False on failure.
+
+    Runs the parts of DISCARD ALL except DEALLOCATE ALL, as one simple query in
+    autocommit mode (so the settings are not rolled back); the connection's
+    autocommit setting is restored afterwards.
     """
     try:
         if con.info.transaction_status != TransactionStatus.IDLE:
@@ -220,7 +229,7 @@ def _reset(con):
         autocommit = con.autocommit
         con.autocommit = True
         try:
-            con.execute("DISCARD ALL")
+            con.execute(_RESET_SQL)
         finally:
             con.autocommit = autocommit
         return True

@@ -109,7 +109,7 @@ Registers a connection profile under `name`. Opens no connection.
 | `client_encoding` | libpq client encoding; also used by psycopg to decode connection errors. |
 | `options` | libpq `options`, server settings for every connection, e.g. `'-c statement_timeout=5000 -c default_transaction_isolation=serializable'`. |
 | `pre_ping` | Run `SELECT 1` on a pooled connection before handing it out; replace it if it fails. |
-| `reset_on_release` | Run `DISCARD ALL` when a connection returns to the pool (clears `SET`, role, temp tables, session advisory locks, `LISTEN`). |
+| `reset_on_release` | Reset a connection when it returns to the pool (clears `SET`, role, temp tables, session advisory locks, `LISTEN`, open cursors; this is `DISCARD ALL` without `DEALLOCATE ALL`, so psycopg's prepared statements stay valid). |
 | `prepare_threshold` | Passed to `psycopg.connect`. `None` disables server-side prepared statements (PgBouncer in transaction mode without prepared statement support). |
 
 **Registration rules**
@@ -421,7 +421,7 @@ Takes an idle connection of the profile, or opens a new one; never waits. Idle c
 | Member | Description |
 |---|---|
 | `con`, `expire` | The connection and its expiry timestamp (`time.time()` based). |
-| `release(con, expire)` | Return a connection: runs `DISCARD ALL` if `reset_on_release`, closes it if the pool already holds `max_connections` idle connections or the reset fails. A connection acquired in another process is not pooled; only this process's handle is dropped. Closed or broken connections are ignored. |
+| `release(con, expire)` | Return a connection: resets it if `reset_on_release`, closes it if the pool already holds `max_connections` idle connections or the reset fails. A connection acquired in another process is not pooled; only this process's handle is dropped. Closed or broken connections are ignored. |
 | `single_connect()` | New unpooled psycopg connection; the caller must close it. Raises `CaddixError` on failure. |
 | `PGPool.close_all(configname=None) -> int` | Classmethod. Close idle connections of one profile or of all profiles; returns the number closed. Connections in use are not affected. Unknown name: `CaddixSessionError`. Runs automatically at interpreter exit. |
 | `PGPool.queues` | Class-level dict: profile name → `queue.Queue` of `(connection, expire)`. Per process: a forked child starts with empty queues. |

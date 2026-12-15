@@ -12,7 +12,7 @@ How Caddix works internally. For using Caddix, read the [User Guide](USER_GUIDE.
 | Nothing saved by accident | No autocommit. Every session ends with a rollback; only `commit()` saves. |
 | No SQL injection | Identifiers via `psycopg.sql.Identifier`, values only as bound parameters. |
 | Speed | Open connections are pooled and reused; bulk inserts use `COPY`. |
-| Clean reuse | Pooled connections are reset with `DISCARD ALL` before reuse. |
+| Clean reuse | Pooled connections are reset before reuse (`DISCARD ALL` without `DEALLOCATE ALL`). |
 | Safe in real deployments | Thread-safe pool, one pool per process (fork-aware), clean shutdown. |
 
 Deliberate non-goals: no ORM, no async API, no autocommit / isolation-level / read-only switches, no query builder beyond equality filters.
@@ -71,7 +71,7 @@ Failing candidates are closed. If the queue is empty, `_connect()` opens a new c
 1. ignore closed or broken connections,
 2. connection acquired in another process (after fork) → `_detach` (see below), done,
 3. queue full → close,
-4. `reset_on_release` → `_reset`: rollback if needed, switch autocommit on, `DISCARD ALL`, restore autocommit; on failure close instead of pooling. psycopg clears its prepared-statement cache when it sees `DISCARD ALL`,
+4. `reset_on_release` → `_reset`: rollback if needed, switch autocommit on, run `_RESET_SQL` (`CLOSE ALL; SET SESSION AUTHORIZATION DEFAULT; RESET ALL; UNLISTEN *; SELECT pg_advisory_unlock_all(); DISCARD PLANS; DISCARD TEMP; DISCARD SEQUENCES`), restore autocommit; on failure close instead of pooling. `DEALLOCATE ALL` is left out on purpose: psycopg only notices a `DISCARD ALL` the first time it sees one on a connection, and its `rollback()` does nothing (and keeps its statement cache) when no transaction is open, so dropping server-side prepared statements would leave psycopg using names that no longer exist,
 5. `put_nowait`, closing the connection on `queue.Full`.
 
 **Processes.** `os.register_at_fork(after_in_child=PGPool._after_fork_in_child)` gives a forked child empty queues and a fresh `Configs._lock`. Inherited connections are detached: the socket descriptor is redirected to `os.devnull` with `dup2`, then the connection is closed, so the termination message never reaches the parent's server session. `PGPool` and `DatabaseSession` store `os.getpid()`; a session used in another process raises `CaddixSessionError`, and its `close()` skips the rollback.

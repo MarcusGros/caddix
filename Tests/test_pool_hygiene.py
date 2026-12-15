@@ -20,6 +20,7 @@ class TestResetOnRelease(unittest.TestCase):
             db.execute("INSERT INTO hygiene_tmp VALUES ('from session 1')")
             db.execute("SELECT pg_advisory_lock(4711)")
             db.execute("LISTEN hygiene_channel")
+            db.execute("DECLARE hygiene_cur CURSOR WITH HOLD FOR SELECT 1")
             db.commit()
         return pid
 
@@ -33,17 +34,38 @@ class TestResetOnRelease(unittest.TestCase):
             self.assertEqual(db.execute_fetchscalar(
                 "SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND pid = pg_backend_pid()"), 0)
             self.assertEqual(db.execute_fetchscalar("SELECT count(*) FROM pg_listening_channels()"), 0)
+            self.assertEqual(db.execute_fetchscalar("SELECT count(*) FROM pg_cursors"), 0)
             with self.assertRaises(CaddixError) as ctx:
                 db.execute("SELECT secret FROM hygiene_tmp")
             self.assertIsInstance(ctx.exception.orig, psycopg.errors.UndefinedTable)
 
     def test_reset_keeps_autocommit_setting_and_prepared_statements_work(self):
         fresh_setup(name='hygiene_prepared', max_connections=1, prepare_threshold=1, **PROFILE)
-        for _ in range(3):  # statements prepared in one session must not break the next after DISCARD ALL
+        for _ in range(3):  # statements prepared in one session must not break the next after the reset
             with DatabaseSession('hygiene_prepared') as db:
                 for i in range(3):
                     self.assertEqual(db.execute_fetchscalar("SELECT %s::int * 2", (i,)), i * 2)
                 self.assertFalse(db.con.autocommit)
+
+    def test_prepared_statements_stay_valid_across_committed_sessions(self):
+        # Regression: a reset with DEALLOCATE ALL left psycopg using prepared statements the server
+        # no longer had, once a session ended after commit() (rollback() is then a no-op in psycopg)
+        fresh_setup(name='hygiene_commits', max_connections=1, **PROFILE)
+        with DatabaseSession('hygiene_commits') as db:
+            db.execute("DROP TABLE IF EXISTS hygiene_rows")
+            db.execute("CREATE TABLE hygiene_rows (id int PRIMARY KEY, v int)")
+            db.execute("INSERT INTO hygiene_rows VALUES (1, 0), (2, 0)")
+            db.commit()
+        with DatabaseSession('hygiene_commits') as db:
+            db.execute("SELECT 1")
+        for n in range(1, 6):
+            with DatabaseSession('hygiene_commits') as db:
+                self.assertEqual(db.update_batch('hygiene_rows', [{'id': 1, 'v': n}, {'id': 2, 'v': n}], ['v'], ['id']), 2)
+                self.assertEqual(db.execute_fetchscalar("SELECT sum(v) FROM hygiene_rows"), 2 * n)
+                db.commit()
+        with DatabaseSession('hygiene_commits') as db:
+            db.execute("DROP TABLE hygiene_rows")
+            db.commit()
 
     def test_reset_disabled_keeps_previous_behavior(self):
         fresh_setup(name='hygiene_noreset', max_connections=1, reset_on_release=False, **PROFILE)

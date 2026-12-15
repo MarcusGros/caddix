@@ -95,7 +95,7 @@ attributes: con, cur, configname, cnf, last_query
 ```
 PGPool(name)                 acquire idle or new connection (never waits); unknown name ! CaddixSessionError; connect fail ! CaddixError
 .con, .expire                connection and absolute expiry timestamp
-.release(con, expire)        reset (DISCARD ALL) and pool, or close if pool full / reset fails; foreign pid -> detach only
+.release(con, expire)        reset (DISCARD ALL minus DEALLOCATE ALL) and pool, or close if pool full / reset fails; foreign pid -> detach only
 .single_connect()            unpooled psycopg connection, caller closes; ! CaddixError
 PGPool.close_all(name=None)  -> int   close idle connections (one profile or all); runs at exit
 PGPool.queues                {name: queue.Queue[(con, expire)]}, per process
@@ -119,7 +119,7 @@ PGPool.queues                {name: queue.Queue[(con, expire)]}, per process
 7. `update()` / `delete()` without any filter `! CaddixSessionError` unless `allow_all=True`.
 8. `update_batch` matches `where_columns` with `=`; NULL keys never match (intentional: keeps index use).
 9. SELECT helpers never add `ORDER BY`.
-10. Pool: one per profile per process; `max_connections` caps idle connections only (no limit on active); `ttl` is absolute age checked on acquire; on release `DISCARD ALL` if `reset_on_release`.
+10. Pool: one per profile per process; `max_connections` caps idle connections only (no limit on active); `ttl` is absolute age checked on acquire; on release reset with `DISCARD ALL` minus `DEALLOCATE ALL` if `reset_on_release` (never add `DEALLOCATE ALL`/`DISCARD ALL`: psycopg's statement cache would point to dropped statements).
 11. After `fork()` the child has empty pools; a session from the parent raises in the child; inherited connections are detached without terminating the parent's server sessions.
 12. Connection failures raise `CaddixError` (not raw psycopg errors).
 13. Python `dict` values are not adapted by psycopg; use `psycopg.types.json.Jsonb(d)` for json/jsonb columns.

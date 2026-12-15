@@ -45,10 +45,11 @@ class Configs:
     :param pre_ping: If true, test each pooled connection with ``SELECT 1`` before
         handing it out and replace it if the server has closed it. Costs one round
         trip per session; default False.
-    :param reset_on_release: If true (default), run ``DISCARD ALL`` when a connection
+    :param reset_on_release: If true (default), reset a connection when it
         returns to the pool, so settings (``SET``, ``SET ROLE``), temporary tables,
-        session advisory locks and ``LISTEN`` of one session never reach the next.
-        Costs one round trip per session; False keeps the previous behavior.
+        session advisory locks, ``LISTEN`` and open cursors of one session never reach
+        the next (``DISCARD ALL`` without ``DEALLOCATE ALL``, so psycopg's prepared
+        statements stay valid). Costs one round trip per session; False keeps the previous behavior.
     :param prepare_threshold: Passed to psycopg: number of executions after which a
         query is prepared on the server. None disables preparing, e.g. behind
         PgBouncer in transaction mode without prepared statement support. Default 5.

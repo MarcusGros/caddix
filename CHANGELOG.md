@@ -9,7 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 - `PGPool.close_all()` closes idle pooled connections; also runs at interpreter exit.
-- `Setup(reset_on_release=True)`: pooled connections are cleaned with `DISCARD ALL` before reuse. Pass `False` to skip it.
+- `Setup(reset_on_release=True)`: pooled connections are reset before reuse (settings, role, temporary tables, advisory locks, `LISTEN`, cursors). Pass `False` to skip it.
 - `Setup(prepare_threshold=...)` is passed to psycopg; `None` disables prepared statements (e.g. for PgBouncer).
 
 ### Fixed

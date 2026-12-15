@@ -33,7 +33,7 @@ Tests/
 │   test_functions_procedures.py, test_row_factories.py, test_config_pool.py
 ├── test_security_penetration.py, test_provocation_edge_cases.py, test_stress_concurrency.py
 ├── test_processes.py   per-process pools, fork, spawn, close_all, clean exit
-├── test_pool_hygiene.py  DISCARD ALL reset, LIMIT/EXISTS transfer, prepare_threshold, opt-in PgBouncer
+├── test_pool_hygiene.py  connection reset, LIMIT/EXISTS transfer, prepare_threshold, opt-in PgBouncer
 └── test_stress.py      opt-in stress tests (CADDIX_STRESS=1)
 docs/                   USER_GUIDE, API_REFERENCE, ARCHITECTURE, DEVELOPER_GUIDE, AI_CONTEXT
 CHANGELOG.md            Keep a Changelog format
