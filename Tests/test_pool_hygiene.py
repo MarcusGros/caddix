@@ -3,10 +3,10 @@ import unittest
 
 import psycopg
 
-from testhelpers import fresh_setup
+from testhelpers import TEST_PORT, fresh_setup
 from caddix.base import DatabaseSession, CaddixError
 
-PROFILE = dict(databasename='caddix', hostname='localhost', username='caddix', password='caddix')
+PROFILE = dict(databasename='caddix', hostname='localhost', port=TEST_PORT, username='caddix', password='caddix')
 
 
 class TestResetOnRelease(unittest.TestCase):

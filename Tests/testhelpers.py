@@ -8,6 +8,10 @@ from caddix.config import Configs
 from caddix.pool import PGPool
 
 
+# Port of the test server; CADDIX_TEST_PORT runs the suite against another local server.
+TEST_PORT = int(os.environ.get('CADDIX_TEST_PORT', 5432))
+
+
 def fresh_setup(name='default', **kwargs):
     """Register a test profile, discarding an earlier registration of the same name.
 

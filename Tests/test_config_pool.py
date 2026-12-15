@@ -12,7 +12,7 @@ from psycopg.conninfo import conninfo_to_dict
 from psycopg.rows import dict_row, tuple_row
 
 import caddix
-from testhelpers import fresh_setup
+from testhelpers import TEST_PORT, fresh_setup
 from caddix.config import Configs
 from caddix.pool import PGPool
 
@@ -204,7 +204,7 @@ class TestConfigAndPool(unittest.TestCase):
         self.assertLessEqual(PGPool.queues['pool_thread_test'].qsize(), 4)
 
     def test_same_name_identical_settings_is_accepted(self):
-        settings = dict(name='dup_same', databasename='caddix', hostname='localhost',
+        settings = dict(name='dup_same', databasename='caddix', hostname='localhost', port=TEST_PORT,
                         username='caddix', password='caddix', max_connections=2)
         fresh_setup(**settings)
         profile = Configs.configs['dup_same']
@@ -219,7 +219,7 @@ class TestConfigAndPool(unittest.TestCase):
             self.assertIs(db.con, pooled)
 
     def test_same_name_different_settings_is_rejected(self):
-        settings = dict(name='dup_diff', databasename='caddix', hostname='localhost',
+        settings = dict(name='dup_diff', databasename='caddix', hostname='localhost', port=TEST_PORT,
                         username='caddix', password='caddix', max_connections=2)
         fresh_setup(**settings)
         profile = Configs.configs['dup_diff']
@@ -246,7 +246,7 @@ class TestConfigAndPool(unittest.TestCase):
             self.assertIs(db.con, pooled)
 
     def test_concurrent_identical_setup_registers_once(self):
-        settings = dict(name='dup_threads', databasename='caddix', hostname='localhost',
+        settings = dict(name='dup_threads', databasename='caddix', hostname='localhost', port=TEST_PORT,
                         username='caddix', password='caddix')
         Configs._configs.pop('dup_threads', None)
         with ThreadPoolExecutor(max_workers=8) as pool:
@@ -261,7 +261,7 @@ class TestConfigAndPool(unittest.TestCase):
             path = os.path.join(tmp, 'app_main.py')
             with open(path, 'w') as f:
                 f.write("import caddix\n"
-                        "caddix.Setup(name='dup_import', databasename='caddix', hostname='localhost',\n"
+                        f"caddix.Setup(name='dup_import', databasename='caddix', hostname='localhost', port={TEST_PORT},\n"
                         "             username='caddix', password='caddix')\n")
             Configs._configs.pop('dup_import', None)
             runpy.run_path(path, run_name='__main__')
@@ -278,7 +278,7 @@ class TestConfigAndPool(unittest.TestCase):
                   "class User:\n"
                   "    id: int\n"
                   "    name: str\n"
-                  "caddix.Setup(name='dup_rowfactory', databasename='caddix', hostname='localhost',\n"
+                  f"caddix.Setup(name='dup_rowfactory', databasename='caddix', hostname='localhost', port={TEST_PORT},\n"
                   "             username='caddix', password='caddix', default_rowfactory=class_row({cls}))\n")
         with tempfile.TemporaryDirectory() as tmp:
             path = os.path.join(tmp, 'app_rf.py')

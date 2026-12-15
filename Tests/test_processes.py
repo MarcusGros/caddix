@@ -11,12 +11,12 @@ import unittest
 import psycopg
 
 import caddix
-from testhelpers import fresh_setup
+from testhelpers import TEST_PORT, fresh_setup
 from caddix.base import DatabaseSession, CaddixSessionError
 from caddix.config import Configs
 from caddix.pool import PGPool
 
-PROFILE = dict(databasename='caddix', hostname='localhost', username='caddix', password='caddix')
+PROFILE = dict(databasename='caddix', hostname='localhost', port=TEST_PORT, username='caddix', password='caddix')
 
 
 def backend_pid(profile='fork_test'):
