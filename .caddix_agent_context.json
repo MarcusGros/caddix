@@ -42,5 +42,6 @@
     "Tests/test_provocation_edge_cases.py",
     "Tests/test_stress_concurrency.py",
     "Tests/test_stress.py (opt-in: CADDIX_STRESS=1)"
-  ]
+  ],
+  "see_also": "docs/AI_CONTEXT.md is the maintained, more complete context file for AI assistants."
 }

@@ -1,879 +1,633 @@
-# Caddix - User Guide & Manual
+# Caddix User Guide
 
-This guide provides a comprehensive, practical walkthrough of **Caddix**, covering configuration management, connection pooling, transaction lifecycles, query execution, bulk operations, stored routines, and custom row mapping.
+This guide explains how to use Caddix to work with a PostgreSQL database from Python. It starts with the basics and needs no prior database experience. Sections marked as advanced can be skipped until you need them.
 
----
-
-## 📑 Table of Contents
-
-1. [Configuration Management (`caddix.Setup`)](#1-configuration-management-caddixsetup)
-   - [Basic Setup](#basic-setup)
-   - [Managing Multiple Databases](#managing-multiple-databases)
-   - [Configuration Parameters](#configuration-parameters)
-2. [Connection Pool (`caddix.PGPool`)](#2-connection-pool-caddixpgpool)
-3. [Database Sessions & Transactions (`caddix.DatabaseSession`)](#3-database-sessions--transactions-caddixdatabasesession)
-   - [Context Manager & Rollback-by-Default](#context-manager--rollback-by-default)
-   - [Committing Transactions](#committing-transactions)
-   - [Explicit / Non-Context Usage](#explicit--non-context-usage)
-   - [Transaction Lifetime](#transaction-lifetime)
-   - [Isolation Level and Session Settings](#isolation-level-and-session-settings)
-   - [Web Frameworks & Repeated Setup](#web-frameworks--repeated-setup)
-   - [Processes & fork](#processes--fork)
-   - [Threading](#threading)
-4. [Executing Raw SQL Queries](#4-executing-raw-sql-queries)
-   - [Parameterized Execution (`execute`, `executemany`)](#parameterized-execution-execute-executemany)
-   - [Cursor Fetch Methods](#cursor-fetch-methods)
-   - [Combined Execute & Fetch Helpers](#combined-execute--fetch-helpers)
-5. [SQL-Free Query Helpers (SELECT API)](#5-sql-free-query-helpers-select-api)
-   - [Selecting Rows (`select_all`, `select_one`, `select_many`)](#selecting-rows-select_all-select_one-select_many)
-   - [Scalar, List & Dict SELECTs (`select_scalar`, `select_list`, `select_dict`)](#scalar-list--dict-selects-select_scalar-select_list-select_dict)
-   - [Python Keywords as Column Names (`_from`, `_class`, etc.)](#python-keywords-as-column-names-_from-_class-etc)
-   - [NULL Value Handling](#null-value-handling)
-   - [Current Scope, Complex Queries & Future Outlook](#current-scope-complex-queries--future-outlook)
-6. [Data Manipulation (CRUD)](#6-data-manipulation-crud)
-   - [Inserting Rows (`insert`)](#inserting-rows-insert)
-   - [Updating Rows (`update`)](#updating-rows-update)
-   - [Deleting Rows (`delete`)](#deleting-rows-delete)
-7. [High-Performance Bulk Operations](#7-high-performance-bulk-operations)
-   - [Lightning-Fast Batch Insert with PostgreSQL COPY (`insert_batch`)](#lightning-fast-batch-insert-with-postgresql-copy-insert_batch)
-   - [Batch Update (`update_batch`)](#batch-update-update_batch)
-   - [Batch Upsert / ON CONFLICT (`upsert_batch`)](#batch-upsert--on-conflict-upsert_batch)
-8. [Stored Functions & Procedures](#8-stored-functions--procedures)
-   - [Calling Functions (`func_scalar`, `func_one`, `func_all`, `call_func`)](#calling-functions-func_scalar-func_one-func_all-call_func)
-   - [Positional and Named Arguments in Functions](#positional-and-named-arguments-in-functions)
-   - [List and Dictionary Functions (`func_list`, `func_dict`)](#list-and-dictionary-functions-func_list-func_dict)
-   - [Calling Stored Procedures (`call_proc`, `call_procedure`)](#calling-stored-procedures-call_proc-call_procedure)
-9. [Result Mapping & Custom Row Factories](#9-result-mapping--custom-row-factories)
-   - [Dictionaries (`dict_row`)](#dictionaries-dict_row---default)
-   - [Tuples & Scalars (`tuple_row`, `scalar_row`)](#tuples--scalars-tuple_row-scalar_row)
-   - [NamedTuples (`namedtuple_row`)](#namedtuples-namedtuple_row)
-   - [Dataclasses & Custom Classes (`class_row`)](#dataclasses--custom-classes-class_row)
-10. [Database Introspection & Utilities](#10-database-introspection--utilities)
-    - [Check Existence (`exists`)](#check-existence-exists)
-    - [Inspect Table Structure (`tabledesc`)](#inspect-table-structure-tabledesc)
-11. [Error Handling & Debugging](#11-error-handling--debugging)
-    - [Concurrency Errors (Deadlocks, Serialization, Timeouts)](#concurrency-errors-deadlocks-serialization-timeouts)
-    - [Windows Notes](#windows-notes)
-    - [Logging SQL Statements](#logging-sql-statements)
-    - [Session Validation Errors (`CaddixSessionError`)](#session-validation-errors-caddixsessionerror)
-12. [Complete Real-World Example](#12-complete-real-world-example)
-13. [Related Documentation](#13-related-documentation)
+For exact signatures and return values of every method, see the [API Reference](API_REFERENCE.md).
 
 ---
 
-## 1. Configuration Management (`caddix.Setup`)
+## Contents
 
-### Basic Setup
+1. [What Caddix does for you](#1-what-caddix-does-for-you)
+2. [A few words first](#2-a-few-words-first)
+3. [Installation](#3-installation)
+4. [Connecting to a database](#4-connecting-to-a-database)
+5. [Sessions and saving changes](#5-sessions-and-saving-changes)
+6. [Reading data](#6-reading-data)
+7. [Adding, changing and deleting rows](#7-adding-changing-and-deleting-rows)
+8. [Working with many rows at once](#8-working-with-many-rows-at-once)
+9. [Writing your own SQL](#9-writing-your-own-sql)
+10. [Stored functions and procedures](#10-stored-functions-and-procedures)
+11. [Choosing the result format](#11-choosing-the-result-format)
+12. [Checking tables](#12-checking-tables)
+13. [Errors](#13-errors)
+14. [Using Caddix in applications (advanced)](#14-using-caddix-in-applications-advanced)
+15. [How the connection pool works (advanced)](#15-how-the-connection-pool-works-advanced)
+16. [Complete example](#16-complete-example)
 
-Before opening sessions, register your database connection details via `caddix.Setup`:
+---
+
+## 1. What Caddix does for you
+
+Caddix is a small Python library for PostgreSQL. It sits on top of [psycopg 3](https://www.psycopg.org/psycopg3/docs/), the standard PostgreSQL driver for Python, and takes care of the parts that are tedious or easy to get wrong:
+
+- **Simple methods instead of SQL** for everyday tasks: `select_all`, `insert`, `update`, `delete` and more.
+- **Safe by default**: changes are only saved when you call `commit()`. If something goes wrong, nothing is saved.
+- **Protection against SQL injection**: table names, column names and values are always passed safely.
+- **Protection against accidents**: `update()` and `delete()` refuse to change a whole table unless you say so.
+- **Fast**: open connections are reused (connection pool), and bulk inserts use PostgreSQL's fastest method (`COPY`).
+- **Full SQL when you need it**: for complex queries you can still write your own SQL.
+
+Caddix is not an ORM: you work with tables and rows, not with mapped classes.
+
+---
+
+## 2. A few words first
+
+If you are new to databases, these terms appear throughout the guide:
+
+| Term | Meaning |
+|---|---|
+| **Table** | Stores data in rows and columns, like a spreadsheet. Example: a `users` table. |
+| **Row** | One entry in a table, e.g. one user. Caddix returns rows as Python dicts by default: `{'id': 1, 'name': 'Alice'}`. |
+| **Column** | One field of every row, e.g. `name` or `email`. |
+| **Query** | A request to the database, written in SQL, e.g. `SELECT * FROM users`. |
+| **Transaction** | A group of changes that is saved completely or not at all. |
+| **Commit** | Saves the changes of the current transaction permanently. |
+| **Rollback** | Throws away the changes of the current transaction. |
+| **Connection** | An open line between your program and the database server. Opening one takes time, so Caddix keeps them open and reuses them. |
+| **Profile** | A named set of connection settings registered with `caddix.Setup`. |
+
+---
+
+## 3. Installation
+
+Caddix needs **Python 3.10 or newer** and a PostgreSQL server.
+
+```bash
+pip install caddix
+# or
+uv add caddix
+```
+
+The PostgreSQL driver `psycopg` (including its precompiled binary part) is installed automatically. `pip install "caddix[c]"` additionally builds psycopg's C implementation from source; this needs a C compiler and the PostgreSQL development files and is rarely necessary.
+
+---
+
+## 4. Connecting to a database
+
+### Register your connection once
+
+Before you can use the database, tell Caddix how to reach it. Do this once when your program starts:
 
 ```python
 import caddix
 
 caddix.Setup(
-    databasename='mydatabase',
-    username='myusername',
-    password='mysecretpassword',
+    databasename='shop',
+    username='shop_user',
+    password='secret',
     hostname='localhost',
     port=5432,
-    connect_timeout=10,
-    application_name='my_service',
-    ttl=30,               # Max. age of a pooled connection (from opening), checked on reuse
-    max_connections=15,   # Max. idle connections kept in the pool (no limit on active ones)
-    verbose=False         # Set to True for detailed query/param debug messages
 )
 ```
 
-### Managing Multiple Databases
+`Setup` does not connect yet. It only stores the settings under the profile name `'default'`. The first connection is opened when you start a session.
 
-You can register multiple independent database configurations using the `name` parameter:
+> [!TIP]
+> Do not write passwords into your code. Read them from environment variables, e.g. `password=os.environ['DB_PASSWORD']`. If you leave `username`, `password` or `hostname` out, the standard PostgreSQL environment variables (`PGUSER`, `PGPASSWORD`, `PGHOST`) and the `.pgpass` file are used.
+
+### Several databases
+
+Give each database its own profile name and choose it when you open a session:
 
 ```python
-import caddix
+caddix.Setup(name='default', databasename='shop', hostname='db.internal')
+caddix.Setup(name='reports', databasename='warehouse', hostname='reports.internal')
 
-# Primary read/write database (default)
-caddix.Setup(
-    name='default',
-    databasename='production_db',
-    username='app_user',
-    password='app_password',
-    hostname='primary-db.internal'
-)
-
-# Read-only replica or analytics database
-caddix.Setup(
-    name='analytics',
-    databasename='warehouse_db',
-    username='analyst',
-    password='analyst_password',
-    hostname='analytics-db.internal',
-    ttl=60,
-    max_connections=20
-)
-
-# Use the analytics database in a session
-with caddix.DatabaseSession(configname='analytics') as db:
-    report = db.execute_fetchall("SELECT date, SUM(revenue) FROM daily_sales GROUP BY date")
+with caddix.DatabaseSession('reports') as db:
+    ...
 ```
 
-### Configuration Parameters
+> [!NOTE]
+> A profile name can be registered only once with a given set of settings. Calling `Setup` again with the **same** name and the **same** settings does nothing, so it is harmless if your setup code runs twice. Calling it with the same name but **different** settings raises `CaddixSessionError`. Use a different name instead.
 
-| Parameter | Type | Default | Description |
-|---|---|---|---|
-| `databasename` | `str` | *(required)* | Name of the PostgreSQL database. |
-| `username` | `str` | `None` | Database user; `None` uses libpq's default (e.g. `PGUSER` or the OS user). |
-| `password` | `str` | `None` | Database password; `None` uses libpq's default (e.g. `PGPASSWORD`, `.pgpass`). |
-| `hostname` | `str` | `None` | Hostname or IP address of the database server; `None` uses libpq's default (local socket). |
-| `port` | `int` | `5432` | Port number of the PostgreSQL server. |
-| `name` | `str` | `'default'` | Unique identifier for this configuration setup. |
-| `connect_timeout` | `int` | `10` | Timeout in seconds when connecting to PostgreSQL. |
-| `application_name` | `str` | `'python'` | Application name displayed in `pg_stat_activity` and logs. |
-| `ttl` | `int` | `10` | Maximum age in seconds of a pooled connection, counted from when it was opened. It is not an idle timeout and is not reset when the connection returns to the pool. It is checked only when a connection is taken from the pool (see [§2](#2-connection-pool-caddixpgpool)). |
-| `max_connections` | `int` | `10` | Maximum number of idle connections kept in the pool. It does not limit simultaneous connections. A connection returned while the pool already holds this many idle connections is closed. |
-| `verbose` | `bool` | `False` | Include full SQL statement and parameters in exception messages (disabled by default; intended for developer debugging). |
-| `default_rowfactory` | `callable` | `dict_row` | Default cursor row factory (`dict_row`, `tuple_row`, etc.). |
-| `cursor_factory` | `callable` | `None` | If set, overrides `default_rowfactory`. |
-| `client_encoding` | `str` | `None` | PostgreSQL client encoding passed to libpq (see [§11](#11-error-handling--debugging)). |
-| `options` | `str` | `None` | libpq `options` string with server settings for every connection of this profile, e.g. `'-c statement_timeout=5000 -c lock_timeout=2000'`. |
-| `pre_ping` | `bool` | `False` | Test each pooled connection with `SELECT 1` before handing it out and replace it if the server has closed it (see [§2](#2-connection-pool-caddixpgpool)). |
-| `reset_on_release` | `bool` | `True` | Run `DISCARD ALL` when a connection returns to the pool, so session state (see [§2](#2-connection-pool-caddixpgpool)) never reaches the next session. One extra round trip per session; `False` skips it. |
-| `prepare_threshold` | `int \| None` | `5` | Passed to psycopg: executions after which a query is prepared on the server. `None` disables preparing (PgBouncer in transaction mode without prepared statement support). |
+### All settings
+
+You only need the first few for a start. The rest have sensible defaults.
+
+| Setting | Default | What it does |
+|---|---|---|
+| `databasename` | *(required)* | Name of the database. |
+| `username` | `None` | Database user. `None` uses `PGUSER` or your system user name. |
+| `password` | `None` | Password. `None` uses `PGPASSWORD` or `.pgpass`. |
+| `hostname` | `None` | Server address. `None` uses `PGHOST` or a local socket. |
+| `port` | `5432` | Server port. |
+| `name` | `'default'` | Profile name. |
+| `connect_timeout` | `10` | Seconds to wait when connecting. |
+| `application_name` | `'python'` | Name shown in PostgreSQL's activity view and logs. |
+| `verbose` | `False` | Put SQL and values into error messages. Useful while developing, see [Errors](#13-errors). |
+| `default_rowfactory` | `dict_row` | Format of returned rows, see [Choosing the result format](#11-choosing-the-result-format). |
+| `cursor_factory` | `None` | Same as `default_rowfactory`; wins if both are given. |
+| `options` | `None` | Server settings for every connection, e.g. `'-c statement_timeout=5000'`. |
+| `client_encoding` | `None` | Character encoding of the connection. Leave it unset unless you have a reason. |
+| `ttl` | `10` | Advanced: maximum age of a pooled connection in seconds. See [§15](#15-how-the-connection-pool-works-advanced). |
+| `max_connections` | `10` | Advanced: how many **idle** connections the pool keeps. Not a limit on simultaneous connections. |
+| `pre_ping` | `False` | Advanced: test a pooled connection before using it. |
+| `reset_on_release` | `True` | Advanced: clean a connection before it is reused. |
+| `prepare_threshold` | `5` | Advanced: set to `None` when you use PgBouncer, see [§14](#pgbouncer). |
 
 ---
 
-## 2. Connection Pool (`caddix.PGPool`)
+## 5. Sessions and saving changes
 
-Caddix manages connections via a thread-safe `queue.Queue` backed pool.
+### Open a session
 
-- **Automatic Lifecycle**: `DatabaseSession` borrows a connection from the pool when it is created and returns it on exit. Already open connections are reused, which avoids the cost of connecting for every session.
-- **Never Waits**: If no idle connection is available, a new one is opened immediately. The pool does not limit or queue active sessions; the limit is the server's `max_connections`.
-- **Checks on Acquisition**: Each idle candidate taken from the pool is checked in this order, and skipped (and closed) if a check fails:
-  1. The connection is closed or marked broken by psycopg.
-  2. It is older than `ttl` seconds.
-  3. It is not idle and cannot be rolled back.
-  4. With `pre_ping=True` only: `SELECT 1` fails.
-
-  If no candidate passes, a new connection is opened. There is no background thread; nothing is checked while connections sit idle.
-- **TTL Semantics**: `ttl` is the maximum age of a connection, counted from when it was opened. It is not an idle timeout and is not reset when the connection returns to the pool. A session that takes a connection just before it expires keeps it until the session ends.
-- **Returning Connections**: On exit the session rolls back and returns the connection. If the pool already holds `max_connections` idle connections, the returned one is closed instead. Closed or broken connections are not returned.
-- **Clean Connections**: With `reset_on_release=True` (default) a returned connection is cleaned with `DISCARD ALL`: settings changed with `SET` (`search_path`, `statement_timeout`, `SET ROLE`, ...), temporary tables, session-level advisory locks and `LISTEN` registrations end with the session that created them, even if it committed. This costs one round trip per session. With `reset_on_release=False` such state stays on the connection and is seen by whichever session gets it next. Caddix deliberately has no autocommit, isolation level or read-only mode; do not change these flags on `db.con` (set the isolation level through `options` instead, see [Isolation Level and Session Settings](#isolation-level-and-session-settings)).
-- **PgBouncer**: In transaction pooling mode, consecutive transactions of one session may run on different server connections. If PgBouncer does not track prepared statements (`max_prepared_statements = 0`, or versions before 1.21), set `prepare_threshold=None` to avoid errors such as `prepared statement "_pg3_0" does not exist`.
-- **Connections Closed by the Server**: If the server ends an idle connection (restart, `pg_terminate_backend`, `idle_session_timeout`, a firewall or NAT timeout), psycopg only notices on the next query. Without `pre_ping`, the first query of the next session using that connection fails with a `CaddixError`; the broken connection is then discarded and later sessions work again. With `pre_ping=True` the dead connection is detected and replaced before the session gets it, at the cost of one extra round trip per session. A `ttl` shorter than the server's or network's idle timeout reduces, but does not remove, the risk.
-- **Standalone Connection**: You can obtain a direct, unmanaged `psycopg.Connection` using `single_connect()` if needed:
-  ```python
-  with caddix.PGPool(configname='default') as pool:
-      raw_conn = pool.single_connect()
-  try:
-      ...
-  finally:
-      raw_conn.close()
-  ```
-  Creating a `PGPool` checks out a pooled connection; the `with` block returns it.
-- **Closing Idle Connections**: `caddix.PGPool.close_all()` closes the idle connections of all profiles, `close_all('name')` those of one profile, and returns how many were closed. Connections used by an open session are not affected; they return to the pool when the session ends, and the pool refills on demand. It runs automatically when the interpreter exits, so pooled connections end cleanly. Call it yourself in a framework shutdown hook if you want to close them earlier, e.g. Litestar `on_shutdown=[lambda: caddix.PGPool.close_all()]`. Wrap it in a `lambda`: Litestar passes the app object to hooks that accept an argument, which `close_all` would take as a profile name.
-- **One Pool per Profile**: Each profile name owns exactly one pool and keeps the settings of its first registration. Calling `Setup` again with the same name and **identical** settings does nothing, so code that runs more than once is safe (see [Web Frameworks & Repeated Setup](#web-frameworks--repeated-setup)). Row factories count as identical when name, code and the classes or functions they use match, so `class_row(User)` registered twice is fine, also when the module defining `User` runs twice. A second `Setup` with the same name but **different** settings raises `CaddixSessionError` naming the differing parameters (never their values); register other settings under another name. Assigning a profile directly via `Setup()['name'] = {...}` raises too. `Setup.configs` and every profile in it are read-only.
-
----
-
-## 3. Database Sessions & Transactions (`caddix.DatabaseSession`)
-
-`caddix.DatabaseSession` is your main gateway for executing queries and managing transactions.
-
-### Context Manager & Rollback-by-Default
-
-Caddix enforces a **safe-by-default** transaction model:
+All database work happens inside a **session**. Use it with `with`, so it is always closed properly:
 
 ```python
 with caddix.DatabaseSession() as db:
-    db.insert('orders', user_id=42, total=99.95)
-    # If an exception occurs, or if db.commit() is omitted,
-    # Caddix automatically rolls back all changes upon leaving this block!
-    db.commit()  # Explicitly commit to persist changes
+    users = db.select_all('users')
 ```
 
-### Committing Transactions
+`DatabaseSession()` uses the profile `'default'`. Pass a name to use another profile: `DatabaseSession('reports')`.
 
-Call `db.commit()` at any logical checkpoint within your session to save your operations to disk.
+### Nothing is saved without commit()
+
+> [!IMPORTANT]
+> Changes are only saved when you call `db.commit()`. When the `with` block ends, everything that was not committed is thrown away (rolled back). This also happens if an error occurs. This is on purpose: a half-finished change never ends up in the database.
 
 ```python
 with caddix.DatabaseSession() as db:
-    db.update('accounts', values={'balance': 100}, id=1)
-    db.update('accounts', values={'balance': 200}, id=2)
-    db.commit()
+    db.insert('orders', customer_id=42, total=99.95)
+    db.update('customers', values={'last_order': 'today'}, id=42)
+    db.commit()   # both changes are saved together
 ```
 
-### Explicit / Non-Context Usage
+If you forget `commit()`, your program runs without an error, but the data is not there afterwards. This is the most common beginner mistake.
 
-While the `with` statement is strongly recommended, you can also manage sessions manually:
+You can commit several times in one session. After `commit()` or `rollback()`, the session keeps working and the next statement starts a new transaction.
+
+### When a statement fails
+
+If a statement fails (for example a duplicate key), PostgreSQL cancels the whole current transaction. Every further statement then fails with `InFailedSqlTransaction` until you call `db.rollback()`:
+
+```python
+with caddix.DatabaseSession() as db:
+    try:
+        db.insert('users', email='alice@example.com')
+        db.commit()
+    except caddix.CaddixError:
+        db.rollback()   # required before the session can be used again
+    db.select_all('users')
+```
+
+> [!TIP]
+> PostgreSQL uses its default isolation level (normally `READ COMMITTED`). If you need another one, set it per profile: `options='-c default_transaction_isolation=serializable'`. Caddix deliberately has no autocommit, isolation-level or read-only switch; do not change those settings on `db.con`.
+
+### Without `with`
+
+If you cannot use `with`, close the session yourself:
 
 ```python
 db = caddix.DatabaseSession()
 try:
-    users = db.select_all('users', active=True)
+    db.insert('logs', message='started')
     db.commit()
 finally:
-    db.close()   # rolls back anything uncommitted and returns the connection to the pool
+    db.close()   # rolls back what is not committed and returns the connection
 ```
 
-After `close()` the session is finished: further calls, including the `fetch*` methods, raise `CaddixSessionError`, because the connection may already belong to another session.
-
-### Transaction Lifetime
-
-Caddix uses psycopg's default, non-autocommit mode:
-
-- The first statement in a session starts a transaction. All further statements run in that transaction until `db.commit()` or `db.rollback()`.
-- After `commit()` or `rollback()`, the session stays usable; the next statement starts a new transaction.
-- If a statement fails, PostgreSQL aborts the transaction. Further statements raise `InFailedSqlTransaction` until you call `db.rollback()`.
-- Leaving the `with` block rolls back whatever is not committed.
-
-### Isolation Level and Session Settings
-
-Caddix uses the server default isolation level (normally `READ COMMITTED`) unless you change it. Because connections are reused, settings that outlive a transaction would leak into later sessions of the same profile. Use one of these patterns:
-
-- **Per profile** (applies to every connection of the profile), via `options`:
-  ```python
-  caddix.Setup(
-      name='billing',
-      databasename='billing',
-      options='-c default_transaction_isolation=serializable -c lock_timeout=2000 -c statement_timeout=30000',
-  )
-  ```
-- **Per transaction** (reset automatically at commit or rollback):
-  ```python
-  with caddix.DatabaseSession() as db:
-      db.execute("SET TRANSACTION ISOLATION LEVEL SERIALIZABLE")  # must be the first statement
-      db.execute("SET LOCAL lock_timeout = '2s'")
-      ...
-      db.commit()
-  ```
-
-Avoid plain `SET ...` and `db.con.isolation_level = ...` in pooled sessions, because they stay active on the connection after it returns to the pool.
-
-How deadlocks, serialization failures and timeouts surface is shown in [Concurrency Errors](#concurrency-errors-deadlocks-serialization-timeouts).
-
-### Web Frameworks & Repeated Setup
-
-Some setups run the code that calls `caddix.Setup(...)` more than once in the same process:
-
-- `python main.py` where `main.py` calls `uvicorn.run("main:app")`: the file runs once as `__main__` and again when uvicorn imports `main` (with `reload=True` in the worker process as well).
-- Startup or lifespan hooks (Litestar `on_startup`, FastAPI/Starlette `lifespan`) run once per app instance, e.g. for every `TestClient` in a test suite.
-- Notebook cells that are run again, or a module importable under two names (`src.app.db` and `app.db`).
-
-With identical settings this is harmless: the profile and its pool are kept. Register profiles in one place, at module level or in a startup hook:
-
-```python
-# db.py
-import caddix
-
-caddix.Setup(databasename='shop', username='app', password='secret', hostname='db', name='default')
-```
-
-```python
-# app.py
-from litestar import Litestar, get
-import caddix
-import db  # registers the profile
-
-@get("/users", sync_to_thread=True)  # caddix is blocking: run the handler in a worker thread
-def list_users() -> list[dict]:
-    with caddix.DatabaseSession() as session:
-        return session.select_all('users')
-
-app = Litestar([list_users])
-```
-
-Worker processes each have their own pool, whether they import the app themselves (`uvicorn --workers`, `litestar run --wc`) or are forked from a preloaded parent (gunicorn `--preload`, see [Processes & fork](#processes--fork)). If settings legitimately differ (e.g. read from an environment that changed), the second `Setup` raises; use a different profile name for the other settings.
-
-### Processes & fork
-
-Each process has its own pool. A process started with `fork()` (gunicorn `--preload`, Celery prefork workers, `multiprocessing` with the `fork` start method, `os.fork()`) starts with empty pools and opens its own connections. Connections inherited from the parent are never used by the child, and dropping them never ends the parent's server sessions.
-
-- A `DatabaseSession` opened before the fork belongs to the parent. In the child, using it raises `CaddixSessionError`; `close()` in the child only drops it and never rolls back the parent's transaction. Open a new session in the child.
-- Profiles registered before the fork are inherited and can be used directly. Registering the same profile again in the child (identical settings) is harmless.
-- Processes started with `spawn` or `forkserver` (`uvicorn --workers`, `litestar run --wc`, Windows, macOS default) import everything fresh and are not affected.
-
-### Threading
-
-- The pool is thread-safe; any number of threads can open their own sessions at the same time.
-- A `DatabaseSession` has no thread affinity or thread-local state. Using one session **sequentially** from different threads is supported, for example an asyncio application that runs each blocking call via `anyio.to_thread.run_sync` or `asyncio.to_thread`. Uncommitted changes stay visible to the following calls because it is the same connection and transaction.
-- Using one session **concurrently** from several threads is not supported. All calls share one cursor and `last_query`, so results and errors of different threads would mix. Open one session per thread or task instead.
+> [!WARNING]
+> After `close()` the session cannot be used anymore. Every method, including `fetchone()` and friends, raises `CaddixSessionError`. Open a new session instead.
 
 ---
 
-## 4. Executing Raw SQL Queries
+## 6. Reading data
 
-For complex queries (JOINs, aggregations, window functions), you can execute raw SQL with secure named parameter binding.
-
-### Parameterized Execution (`execute`, `executemany`)
+### Rows
 
 ```python
 with caddix.DatabaseSession() as db:
-    # Single query with named parameters %(param)s
-    db.execute(
-        """
-        SELECT u.id, u.username, COUNT(o.id) AS order_count
-        FROM users u
-        LEFT JOIN orders o ON o.user_id = u.id
-        WHERE u.created_at >= %(since)s
-        GROUP BY u.id, u.username
-        HAVING COUNT(o.id) > %(min_orders)s
-        """,
-        since='2025-01-01',
-        min_orders=5
-    )
+    # all rows of a table
+    users = db.select_all('users')
 
-    # Batch execution with executemany
-    db.executemany(
-        "INSERT INTO audit_log (action, user_id) VALUES (%(action)s, %(uid)s)",
-        [
-            {'action': 'LOGIN', 'uid': 1},
-            {'action': 'LOGOUT', 'uid': 2},
-        ]
-    )
+    # only rows that match: WHERE role = 'admin' AND active = true
+    admins = db.select_all('users', role='admin', active=True)
 
-    # Collect RETURNING rows of every execution
-    db.executemany(
-        "INSERT INTO audit_log (action, user_id) VALUES (%(action)s, %(uid)s) RETURNING id",
-        [{'action': 'LOGIN', 'uid': 3}, {'action': 'LOGIN', 'uid': 4}],
-        returning=True,
-    )
-    new_ids = db.fetchall_results()   # rows from both inserts
-    db.commit()
-```
+    # only some columns
+    names = db.select_all('users', columns=['id', 'name'], active=True)
 
-### Cursor Fetch Methods
-
-After calling `db.execute()`, fetch results using any of the specialized fetch helpers:
-
-```python
-with caddix.DatabaseSession() as db:
-    db.execute("SELECT id, username, email FROM users WHERE role = %(role)s", role='admin')
-
-    # 1. Fetch single row (as dict) or None
-    first_admin = db.fetchone()
-
-    # 2. Fetch all rows (as list of dicts)
-    all_admins = db.fetchall()
-
-    # 3. Fetch up to N rows
-    batch = db.fetchmany(10)
-
-    # 4. Fetch single scalar value from the first column of the first row
-    db.execute("SELECT COUNT(*) FROM users")
-    total_users = db.fetchscalar()  # e.g. 1500
-
-    # 5. Fetch a flat list of values from the first column across all rows
-    db.execute("SELECT email FROM users WHERE active = true")
-    email_list = db.fetchlist()     # ['a@test.com', 'b@test.com', ...]
-
-    # 6. Fetch a dictionary mapping column 1 (key) -> column 2 (value)
-    db.execute("SELECT id, username FROM users")
-    id_to_user_map = db.fetchdict() # {1: 'alice', 2: 'bob', ...}
-```
-
-### Combined Execute & Fetch Helpers
-
-Execute SQL and fetch results in a single concise call:
-
-```python
-with caddix.DatabaseSession() as db:
-    # Execute and fetch one row
-    user = db.execute_fetchone("SELECT * FROM users WHERE id = %(id)s", id=42)
-
-    # Execute and fetch all rows
-    active_users = db.execute_fetchall("SELECT * FROM users WHERE active = %(a)s", a=True)
-
-    # Execute and fetch multiple rows
-    sample = db.execute_fetchmany("SELECT * FROM events", size=5)
-
-    # Execute and fetch a scalar
-    user_count = db.execute_fetchscalar("SELECT COUNT(*) FROM users")
-
-    # Execute and fetch flat list
-    emails = db.execute_fetchlist("SELECT email FROM users WHERE active = %(a)s", a=True)
-
-    # Execute and fetch key-value dictionary
-    sku_price_map = db.execute_fetchdict("SELECT sku, price FROM products")
-```
-
----
-
-## 5. SQL-Free Query Helpers (SELECT API)
-
-Caddix provides expressive, SQL-injection-proof helpers for common `SELECT` operations.
-
-### Selecting Rows (`select_all`, `select_one`, `select_many`)
-
-```python
-with caddix.DatabaseSession() as db:
-    # 1. select_all: get all matching records
-    all_admins = db.select_all('users', role='admin', active=True)
-
-    # Select specific columns only
-    user_names = db.select_all('users', columns=['id', 'username'], active=True)
-
-    # 2. select_one: get first matching record (or None)
+    # the first matching row, or None if there is none
     user = db.select_one('users', id=10)
 
-    # 3. select_many: limit result set size
-    recent_signups = db.select_many('users', size=5, active=True)
+    # at most 5 matching rows
+    some = db.select_many('users', 5, active=True)
 ```
 
-`select_one`, `select_scalar` and `select_many` add `LIMIT 1` or `LIMIT size`, so only the rows returned are transferred. None of them adds an ordering: without `ORDER BY` (raw SQL) PostgreSQL may return any matching rows.
+Each row is a dict: `user['name']`.
 
-### Scalar, List & Dict SELECTs (`select_scalar`, `select_list`, `select_dict`)
+> [!NOTE]
+> `select_one` and `select_many` do not sort. Without sorting, PostgreSQL may return any matching rows. If the order matters (e.g. "the 5 newest"), write your own SQL with `ORDER BY`, see [Writing your own SQL](#9-writing-your-own-sql).
+
+### Single values, lists and dicts
 
 ```python
 with caddix.DatabaseSession() as db:
-    # Get a single column's value
-    email = db.select_scalar('users', column='email', id=42)
+    # one value: 'alice@example.com'
+    email = db.select_scalar('users', 'email', id=42)
 
-    # Get a list of column values
-    all_tags = db.select_list('tags', column='name', category='tech')
+    # one column as list: ['python', 'sql', ...]
+    tags = db.select_list('tags', 'name', category='tech')
 
-    # Get a dictionary mapping primary key to a column value
-    id_name_dict = db.select_dict('users', column_key='id', column_value='username', active=True)
+    # two columns as dict: {1: 'alice', 2: 'bob'}
+    names = db.select_dict('users', 'id', 'name')
 ```
 
-### Python Keywords as Column Names (`_from`, `_class`, etc.)
+### How filters work
 
-If your database table has column names that collide with Python reserved keywords (such as `from`, `class`, `type`, `import`, `order`, `group`), prefix the argument with an underscore `_`:
+Filters are written as `column=value` and combined with AND:
+
+| You write | Caddix asks the database for |
+|---|---|
+| `db.select_all('users', role='admin')` | `WHERE role = 'admin'` |
+| `db.select_all('users', role='admin', active=True)` | `WHERE role = 'admin' AND active = true` |
+| `db.select_all('users', deleted_at=None)` | `WHERE deleted_at IS NULL` |
+
+For anything else (greater than, `LIKE`, `IN`, `OR`, sorting, paging) write your own SQL, see [§9](#9-writing-your-own-sql).
+
+### Column names that are Python keywords
+
+Python does not allow `from=` or `class=` as argument names. Put an underscore in front; Caddix removes exactly one:
 
 ```python
-with caddix.DatabaseSession() as db:
-    # '_from' is automatically mapped to column 'from'
-    # '_type' is automatically mapped to column 'type'
-    messages = db.select_all('messages', _from='support@example.com', _type='urgent')
+db.select_all('messages', _from='support@example.com', _type='urgent')
+# WHERE "from" = ... AND "type" = ...
 ```
 
-Exactly one leading underscore is removed from keyword arguments. **Dictionaries are always used verbatim.** To address a column whose real name starts with an underscore (for example `_intern`), pass it in a dict: `where=` for filters (all `select_*` methods, `exists`, `update`, `delete`), `values=` for `insert` and `update`, and the row dicts of the batch methods:
+If a column really starts with an underscore (e.g. `_intern`), pass it in a dict. Dicts are always used exactly as written:
 
 ```python
-with caddix.DatabaseSession() as db:
-    db.insert('contracts', values={'_intern': 'x'}, title='Contract A')  # dict + keywords can be combined
-    row = db.select_one('contracts', where={'_intern': 'x'})
-    db.update('contracts', values={'_intern': 'y'}, where={'_intern': 'x'})
-    db.delete('contracts', where={'_intern': 'y'})
-    db.commit()
+db.select_one('contracts', where={'_intern': 'x'})
 ```
 
-Giving the same column both in a dict and as a keyword raises `CaddixSessionError`.
+`where=` works for all `select_*` methods, `exists`, `update` and `delete`. You can combine it with normal filters; naming the same column in both raises `CaddixSessionError`.
 
-### NULL Value Handling
+### Table names
 
-Passing `None` as a value automatically translates to SQL `IS NULL`:
-
-```python
-with caddix.DatabaseSession() as db:
-    # Generates: WHERE deleted_at IS NULL AND verified = true
-    active_users = db.select_all('users', deleted_at=None, verified=True)
-```
-
-### Current Scope, Complex Queries & Future Outlook
-
-The SQL-free `select_*` helpers are intentionally lightweight and focused on exact-match equality filters (`column=value`) and `IS NULL` checks (`column=None`).
-
-#### Handling Advanced Queries with Raw SQL
-When your application requires advanced SQL query capabilities, use Caddix's parameterized `execute_*` helpers (such as `execute_fetchall` or `execute_fetchone`):
-- **Comparison operators**: `>`, `<`, `>=`, `<=`, `!=` / `<>`
-- **Set inclusion & pattern matching**: `IN (...)`, `LIKE`, `ILIKE`
-- **Complex boolean logic**: `OR` conditions, parentheses, expressions
-- **Sorting & Pagination**: Explicit `ORDER BY`, `LIMIT`, and `OFFSET`
-
-```python
-with caddix.DatabaseSession() as db:
-    # Advanced filtering, pattern matching, ordering, and pagination
-    active_users = db.execute_fetchall(
-        """
-        SELECT id, username, email, score
-        FROM users
-        WHERE (score > %(min_score)s OR role = %(role)s)
-          AND status IN (%(s1)s, %(s2)s)
-          AND email LIKE %(pattern)s
-        ORDER BY score DESC, created_at ASC
-        LIMIT %(limit)s OFFSET %(offset)s
-        """,
-        min_score=100,
-        role='admin',
-        s1='active',
-        s2='verified',
-        pattern='%@company.com',
-        limit=25,
-        offset=50
-    )
-```
-
-#### Note on Future Enhancements
-Extended query-building features (such as comparison operators, custom ordering, or pagination syntax) may be considered and introduced in future versions. However, this is an open possibility without guarantees or fixed schedules; currently, parameterized Raw SQL is the standard and recommended approach for non-trivial querying.
+- Use `schema.table` for tables outside the default schema: `db.select_all('billing.invoices')`.
+- Names are **case-sensitive** and used exactly as written. A table created with `CREATE TABLE Users (...)` is stored by PostgreSQL as `users` (lower case), so use `'users'`.
 
 ---
 
-## 6. Data Manipulation (CRUD)
+## 7. Adding, changing and deleting rows
 
-### Inserting Rows (`insert`)
-
-Insert single records and optionally return generated values (`id`, timestamps, etc.):
+### Insert
 
 ```python
 with caddix.DatabaseSession() as db:
-    # Simple insert
-    db.insert('users', username='alice', email='alice@example.com', role='member')
-    db.commit()
+    db.insert('users', name='Alice', email='alice@example.com')
 
-    # Insert with RETURNING (e.g. auto-incremented ID)
-    result = db.insert('users', returning='id', username='bob', email='bob@example.com')
-    print("New User ID:", result['id'])
-    db.commit()
+    # get generated values back, e.g. the new id
+    row = db.insert('users', returning='id', name='Bob', email='bob@example.com')
+    print(row['id'])
 
-    # Insert with RETURNING all columns
-    new_user = db.insert('users', returning='*', username='charlie', email='charlie@example.com')
-    print("Created at:", new_user['created_at'])
     db.commit()
 ```
 
-### Updating Rows (`update`)
+`returning` accepts a column name, several names (`'id, created_at'` or a list) or `'*'` for all columns.
 
-Update rows matching specific filter criteria:
+### Update
 
 ```python
 with caddix.DatabaseSession() as db:
-    # Update active status for guest accounts
+    # values= says what to change, the other arguments say which rows
     db.update('users', values={'active': False}, role='guest')
-    db.commit()
 
-    # Update with RETURNING clause
-    updated_rows = db.update(
-        'users',
-        values={'last_login': '2025-11-19'},
-        returning='id, email',
-        id=42
-    )
-    db.commit()
+    # get the changed rows back
+    changed = db.update('users', values={'name': 'Alice B.'}, returning='id, name', id=1)
 
-    # Intentionally updating all rows in a table requires allow_all=True
-    db.update('users', values={'newsletter': False}, allow_all=True)
     db.commit()
 ```
 
-> 🛡️ **Safety Guard**: Calling `db.update('table_name', values=...)` without WHERE filter criteria raises a `CaddixSessionError`, just like `delete()`. To intentionally update all rows, pass `allow_all=True`.
+With `check_changes=True` only rows where a value actually differs are updated (useful for triggers and "last modified" columns).
 
-### Deleting Rows (`delete`)
-
-Delete specific rows matching filter arguments:
+### Delete
 
 ```python
 with caddix.DatabaseSession() as db:
-    # Delete specific user
     db.delete('users', id=99)
-    db.commit()
-
-    # Delete all inactive guest accounts
-    db.delete('users', role='guest', active=False)
-    db.commit()
-
-    # Intentionally deleting all rows in a table requires allow_all=True
-    db.delete('temp_logs', allow_all=True)
+    db.delete('sessions', user_id=42, active=False)
     db.commit()
 ```
 
-> 🛡️ **Safety Guard**: Calling `db.delete('table_name')` without WHERE filter criteria will raise a `CaddixSessionError` to prevent accidental full-table data loss. To intentionally delete all rows, pass `allow_all=True`.
+> [!CAUTION]
+> `update()` and `delete()` without any filter would change or delete **every row** of the table. Caddix refuses this and raises `CaddixSessionError`. If you really mean it, say so explicitly:
+> ```python
+> db.delete('temp_import', allow_all=True)
+> db.update('users', values={'newsletter': False}, allow_all=True)
+> ```
+
+### Special data types
+
+| Python value | PostgreSQL column | How to pass it |
+|---|---|---|
+| `int`, `float`, `Decimal`, `str`, `bool` | numbers, text, boolean | directly |
+| `datetime`, `date`, `time` | timestamps and dates | directly (prefer timezone-aware datetimes) |
+| `list` | arrays, e.g. `text[]` | directly: `tags=['a', 'b']` |
+| `uuid.UUID`, `bytes` | `uuid`, `bytea` | directly |
+| `dict` | `json` / `jsonb` | wrap it: `data=Jsonb({'a': 1})` |
+
+> [!WARNING]
+> A plain Python `dict` cannot be stored directly and raises an error. Wrap it with psycopg's `Jsonb`:
+> ```python
+> from psycopg.types.json import Jsonb
+> db.insert('events', payload=Jsonb({'type': 'login', 'user': 42}))
+> ```
 
 ---
 
-## 7. High-Performance Bulk Operations
+## 8. Working with many rows at once
 
-When inserting or updating hundreds, thousands, or millions of records, standard loops are too slow. Caddix provides dedicated high-performance batch methods.
+For hundreds or millions of rows, use the batch methods. Each takes a list of dicts, one dict per row.
 
-### Lightning-Fast Batch Insert with PostgreSQL COPY (`insert_batch`)
-
-When `returning=None`, `insert_batch` uses PostgreSQL's native streaming **`COPY FROM STDIN`** protocol:
+### Insert many rows
 
 ```python
-records = [
-    {'device_id': 1, 'temperature': 21.4, 'humidity': 45.2, 'recorded_at': '2025-11-19 12:00:00'},
-    {'device_id': 2, 'temperature': 22.1, 'humidity': 43.8, 'recorded_at': '2025-11-19 12:00:01'},
-    # ... thousands of sensor readings
+rows = [
+    {'device': 1, 'temperature': 21.4},
+    {'device': 2, 'temperature': 22.1},
+    # ... many more
 ]
 
 with caddix.DatabaseSession() as db:
-    # Ingests large datasets in milliseconds
-    count = db.insert_batch('telemetry', records)
-    db.commit()
-    print(f"Successfully ingested {count} telemetry records.")
-```
-
-Columns are taken from the first row. Later rows may leave keys out (they are stored as `NULL`), but a key that the first row does not have raises `CaddixSessionError`, so no value is dropped silently. Put every column into the first row, with `None` if needed.
-
-If you need returned IDs or values, pass `returning='id'`:
-```python
-with caddix.DatabaseSession() as db:
-    new_ids = db.insert_batch('users', records, returning='id')
+    count = db.insert_batch('readings', rows)   # number of inserted rows
     db.commit()
 ```
 
-### Batch Update (`update_batch`)
+This uses PostgreSQL's `COPY`, the fastest way to load data. If you need values back (e.g. new ids), pass `returning='id'`; this is slower because each row becomes its own `INSERT`.
 
-Update multiple records in a single batch query:
+> [!IMPORTANT]
+> The **first row decides which columns are written**. Later rows may leave a column out (it becomes `NULL`), but a column that the first row does not have raises `CaddixSessionError`, so no value is lost silently. Put every column into the first row, with `None` where needed.
+
+### Update many rows
 
 ```python
 updates = [
-    {'id': 1, 'status': 'PROCESSED', 'attempts': 3},
-    {'id': 2, 'status': 'FAILED', 'attempts': 5},
-    {'id': 3, 'status': 'PROCESSED', 'attempts': 1},
+    {'id': 1, 'status': 'done'},
+    {'id': 2, 'status': 'failed'},
 ]
 
 with caddix.DatabaseSession() as db:
-    # Update 'status' and 'attempts' matching by 'id'
-    db.update_batch(
-        'job_queue',
-        values=updates,
-        update_columns=['status', 'attempts'],
-        where_columns=['id']
-    )
+    db.update_batch('jobs', updates, update_columns=['status'], where_columns=['id'])
     db.commit()
 ```
 
-`where_columns` are compared with `=`. A row whose key column is NULL is never matched, even if the mapping contains `None` for that key.
+`where_columns` identify the row, `update_columns` are changed. `update_columns='*'` means "all columns of the first row except the `where_columns`".
 
-### Batch Upsert / ON CONFLICT (`upsert_batch`)
+> [!NOTE]
+> Rows are matched with `=`. A row whose key column is `NULL` is never matched.
 
-Insert rows or update them automatically on primary key or unique constraint conflicts (`INSERT ... ON CONFLICT DO UPDATE`):
+### Insert or update (upsert)
+
+Inserts new rows and updates rows that already exist (by primary key or unique column):
 
 ```python
 products = [
-    {'sku': 'PRD-001', 'title': 'Mechanical Keyboard', 'price': 129.99, 'stock': 45},
-    {'sku': 'PRD-002', 'title': 'Wireless Mouse', 'price': 39.99, 'stock': 120},
+    {'sku': 'A-1', 'title': 'Keyboard', 'price': 129.99},
+    {'sku': 'B-2', 'title': 'Mouse', 'price': 39.99},
 ]
 
 with caddix.DatabaseSession() as db:
-    # If 'sku' conflicts, update 'price' and 'stock'
-    db.upsert_batch(
-        'products',
-        values=products,
-        conflict_columns=['sku'],
-        update_columns=['price', 'stock']
+    db.upsert_batch('products', products, conflict_columns=['sku'], update_columns=['price'])
+    db.commit()
+```
+
+- `update_columns='*'` (default) updates all columns except the `conflict_columns`.
+- `update_columns=None` only inserts new rows and leaves existing ones unchanged.
+
+---
+
+## 9. Writing your own SQL
+
+For joins, sorting, comparisons and anything else, write SQL yourself. **Never put values into the SQL text yourself.** Use placeholders and pass the values separately; Caddix and psycopg insert them safely.
+
+```python
+with caddix.DatabaseSession() as db:
+    top = db.execute_fetchall(
+        """
+        SELECT id, name, score
+        FROM users
+        WHERE score > %(min_score)s AND email LIKE %(pattern)s
+        ORDER BY score DESC
+        LIMIT %(limit)s
+        """,
+        min_score=100, pattern='%@example.com', limit=10,
     )
-    db.commit()
+```
 
-    # Or update ALL non-conflict columns by passing update_columns='*'
-    db.upsert_batch('products', products, conflict_columns=['sku'], update_columns='*')
-    db.commit()
+> [!CAUTION]
+> Never build SQL with f-strings or `+`, e.g. `f"SELECT * FROM users WHERE name = '{name}'"`. This allows SQL injection, the most common way databases get attacked. Always use `%(name)s` or `%s` placeholders.
+
+Placeholders come in two styles:
+
+```python
+db.execute("SELECT * FROM users WHERE id = %(id)s", id=42)      # named
+db.execute("SELECT * FROM users WHERE id = %s AND role = %s", 42, 'admin')   # positional
+```
+
+### Run and fetch in one step
+
+| Method | Returns |
+|---|---|
+| `execute_fetchall(sql, ...)` | all rows (list) |
+| `execute_fetchone(sql, ...)` | first row or `None` |
+| `execute_fetchmany(sql, size, ...)` | up to `size` rows |
+| `execute_fetchscalar(sql, ...)` | first value of the first row, e.g. a count |
+| `execute_fetchlist(sql, ...)` | first column of all rows as list |
+| `execute_fetchdict(sql, ...)` | two columns as dict |
+
+```python
+count = db.execute_fetchscalar("SELECT count(*) FROM users")
+prices = db.execute_fetchdict("SELECT sku, price FROM products")
+```
+
+### Run first, fetch later
+
+`execute()` only runs the statement. Fetch the result afterwards with `fetchone()`, `fetchall()`, `fetchmany(n)`, `fetchscalar()`, `fetchlist()` or `fetchdict()`:
+
+```python
+db.execute("SELECT id, name FROM users WHERE role = %(role)s", role='admin')
+first = db.fetchone()
+rest = db.fetchall()
+```
+
+### The same statement for many values
+
+```python
+db.executemany(
+    "INSERT INTO audit_log (action, user_id) VALUES (%(action)s, %(uid)s)",
+    [{'action': 'login', 'uid': 1}, {'action': 'logout', 'uid': 2}],
+)
+
+# with RETURNING: collect the results of all executions
+db.executemany("INSERT INTO tags (name) VALUES (%(name)s) RETURNING id",
+               [{'name': 'a'}, {'name': 'b'}], returning=True)
+ids = db.fetchall_results()
 ```
 
 ---
 
-## 8. Stored Functions & Procedures
+## 10. Stored functions and procedures
 
-Caddix provides first-class, secure methods for executing PostgreSQL stored functions and stored procedures directly, eliminating the need to write boilerplate SQL (`SELECT * FROM ...` or `CALL ...`).
+PostgreSQL can store functions and procedures on the server. Caddix calls them without you writing the SQL.
 
-### Calling Functions (`func_scalar`, `func_one`, `func_all`, `call_func`)
-
-Depending on what your PostgreSQL function returns, Caddix provides intuitive helper methods:
-
-- **`func_scalar(funcname, *args, **kwargs)`**: Executes `SELECT funcname(...)` and returns a single scalar value.
-- **`func_one(funcname, *args, **kwargs)`**: Executes `SELECT * FROM funcname(...)` and returns a single row.
-- **`func_all(funcname, *args, **kwargs)`** (or **`call_func`** / **`call_function`**): Executes `SELECT * FROM funcname(...)` and returns all rows as a list.
-- **`func_many(funcname, size, *args, **kwargs)`**: Executes `SELECT * FROM funcname(...)` and returns up to `size` rows.
-
-```python
-with caddix.DatabaseSession() as db:
-    # 1. Scalar function: returns single value (e.g. integer)
-    total = db.func_scalar('calculate_order_total', 101, discount=0.10)
-    print("Total:", total)
-
-    # 2. Table function returning a single row
-    profile = db.func_one('get_user_profile', user_id=42)
-    print("User profile:", profile)
-
-    # 3. Table function returning multiple rows
-    active_users = db.func_all('get_active_users', min_rank=3)
-    # or using call_func:
-    # active_users = db.call_func('get_active_users', min_rank=3)
-    for u in active_users:
-        print(u['id'], u['name'])
-```
-
-### Positional and Named Arguments in Functions
-
-Caddix supports positional arguments (`*args`), PostgreSQL named arguments (`name => value` via `**kwargs`), and Python keyword sanitization (`_from`, `_class`, etc.):
+| Method | Runs | Returns |
+|---|---|---|
+| `func_scalar(name, ...)` | `SELECT name(...)` | one value |
+| `func_one(name, ...)` | `SELECT * FROM name(...)` | first row or `None` |
+| `func_all(name, ...)` | `SELECT * FROM name(...)` | all rows |
+| `func_many(name, size, ...)` | `SELECT * FROM name(...)` | up to `size` rows |
+| `func_list(name, ...)` | `SELECT * FROM name(...)` | first column as list |
+| `func_dict(name, ...)` | `SELECT * FROM name(...)` | two columns as dict |
+| `call_proc(name, ...)` | `CALL name(...)` | output values as a row, or `None` |
 
 ```python
 with caddix.DatabaseSession() as db:
-    # Positional arguments: calculate_distance(lat1, lon1, lat2, lon2)
-    dist = db.func_scalar('calculate_distance', 52.5200, 13.4050, 48.8566, 2.3522)
+    total = db.func_scalar('order_total', 101)                 # positional argument
+    total = db.func_scalar('order_total', order_id=101)        # named: order_total(order_id => 101)
+    users = db.func_all('reporting.active_users', min_rank=3)  # schema-qualified name
 
-    # Named arguments (rendered safely as calculate_distance(lat1 => ..., ...))
-    dist = db.func_scalar('calculate_distance', lat1=52.5200, lon1=13.4050, lat2=48.8566, lon2=2.3522)
-
-    # Schema-qualified function names
-    result = db.func_scalar('geo.calculate_distance', 52.52, 13.40, 48.85, 2.35)
-
-    # Reserved Python keywords in argument names
-    db.func_scalar('filter_logs', _from='2025-01-01', _to='2025-01-31')
-```
-
-### List and Dictionary Functions (`func_list`, `func_dict`)
-
-- **`func_list(funcname, *args, **kwargs)`**: Extracts the first column of all returned rows into a flat Python list.
-- **`func_dict(funcname, *args, **kwargs)`**: Converts 2-column result rows into a Python key-value dictionary.
-
-```python
-with caddix.DatabaseSession() as db:
-    # Returns [101, 102, 103]
-    active_ids = db.func_list('get_active_user_ids')
-
-    # Function returning key/value pairs -> {'tax_rate': 0.19, 'currency': 'EUR'}
-    settings = db.func_dict('get_app_settings', category='billing')
-```
-
-### Calling Stored Procedures (`call_proc`, `call_procedure`)
-
-Use **`call_proc(procname, *args, **kwargs)`** (or alias **`call_procedure`**) to execute PostgreSQL stored procedures (`CALL proc(...)`):
-
-- **Procedures without return values**: Executes the procedure and returns `None`.
-- **Procedures with `OUT` / `INOUT` parameters**: Returns the output values as a dictionary (or row-factory format).
-
-```python
-with caddix.DatabaseSession() as db:
-    # 1. Procedure performing database modifications (requires commit)
-    db.call_proc('archive_old_records', threshold_days=90)
+    db.call_proc('archive_old_orders', days=90)
     db.commit()
-
-    # 2. Procedure with OUT parameters (sum, prod)
-    result = db.call_proc('calculate_stats', 10, 20, None, None)
-    print("Stats:", result)  # {'sum': 30, 'prod': 200}
 ```
+
+`call_func` and `call_function` are other names for `func_all`; `call_procedure` is another name for `call_proc`.
 
 ---
 
-## 9. Result Mapping & Custom Row Factories
+## 11. Choosing the result format
 
-By default, Caddix returns rows as Python `dict` objects. You can easily switch to any psycopg-compatible row factory globally in `Setup` or per-session.
-
-### Dictionaries (`dict_row`) - Default
+Rows are dicts by default. You can choose another format for one session or for a whole profile:
 
 ```python
-with caddix.DatabaseSession() as db:
-    user = db.select_one('users', id=1)
-    print(user['username'], user['email'])
-```
+import caddix
+from dataclasses import dataclass
 
-### Tuples & Scalars (`tuple_row`, `scalar_row`)
-
-```python
+# tuples: (1, 'alice')
 with caddix.DatabaseSession(cursor_factory=caddix.tuple_row) as db:
     row = db.select_one('users', id=1)
-    print(row[0], row[1])  # (1, 'alice')
-```
 
-### NamedTuples (`namedtuple_row`)
-
-```python
+# named tuples: row.id, row.name
 with caddix.DatabaseSession(cursor_factory=caddix.namedtuple_row) as db:
-    user = db.select_one('users', id=1)
-    print(user.id, user.username, user.email)
-```
+    row = db.select_one('users', id=1)
 
-### Dataclasses & Custom Classes (`class_row`)
-
-Automatically map query results directly into your Python `@dataclass` or custom classes:
-
-```python
-from dataclasses import dataclass
-import caddix
-
+# your own class or dataclass
 @dataclass
 class User:
     id: int
-    username: str
+    name: str
     email: str
-    active: bool
 
 with caddix.DatabaseSession(cursor_factory=caddix.class_row(User)) as db:
-    user_obj: User = db.select_one('users', id=1)
-    print(isinstance(user_obj, User))  # True
-    print(f"User: {user_obj.username} <{user_obj.email}>")
+    user = db.select_one('users', columns='id, name, email', id=1)
+    print(user.name)
+
+# for every session of a profile
+caddix.Setup(databasename='shop', default_rowfactory=caddix.namedtuple_row)
 ```
+
+> [!NOTE]
+> With `class_row`, the selected columns must match the fields of your class. Select exactly the columns you need.
 
 ---
 
-## 10. Database Introspection & Utilities
+## 12. Checking tables
 
-### Check Existence (`exists`)
-
-Quickly check if at least one row matching your conditions exists:
+### Does a matching row exist?
 
 ```python
 with caddix.DatabaseSession() as db:
-    if db.exists('users', email='test@example.com'):
-        print("An account with this email already exists.")
+    if db.exists('users', email='alice@example.com'):
+        print('Email already registered')
 ```
 
-`exists()` runs `SELECT EXISTS (...)`: the server stops at the first match and returns one boolean, however large the table is. A table that does not exist raises `CaddixError` (`e.orig` is `psycopg.errors.UndefinedTable`) and, like any failed statement, aborts the transaction until `db.rollback()`. Table and column names are case-sensitive identifiers: `exists('Users')` looks for a table created as `"Users"`, not for `users`.
+`exists()` is fast even on huge tables: the database stops at the first match.
 
-### Inspect Table Structure (`tabledesc`)
-
-Read column names, data types, length, primary keys, foreign keys, and defaults directly from PostgreSQL's system catalog:
+### What columns does a table have?
 
 ```python
 with caddix.DatabaseSession() as db:
-    # Get column metadata as a dictionary indexed by column name
-    schema = db.tabledesc('users', asdict=True)
-    
-    print("Email type:", schema['email']['type'])          # e.g. 'character varying(255)'
-    print("Is ID primary key?", schema['id']['primarykey']) # True
-    print("Is email nullable?", not schema['email']['notnull'])
-    print("Default value for created_at:", schema['created_at']['default'])
+    columns = db.tabledesc('users', asdict=True)
+    print(columns['email']['type'])        # 'character varying(255)'
+    print(columns['id']['primarykey'])     # True
 ```
 
-`tabledesc()` resolves names like a query does: schema-qualified names directly, unqualified names through the `search_path`, case-sensitive. It describes tables, partitioned tables, views, materialized views and foreign tables. A table that does not exist raises `CaddixError` (`e.orig` is `psycopg.errors.UndefinedTable`).
+Each column has `type`, `length`, `notnull`, `primarykey`, `uniquekey`, `foreignkey` and `default`. Without `asdict=True` you get a list with a `name` per entry. Tables, views, materialized views and foreign tables are supported.
+
+> [!IMPORTANT]
+> If the table does not exist, both methods raise `CaddixError` (it does not silently return `False` or an empty result). Check the spelling: table names are case-sensitive. Like every failed statement, this cancels the current transaction until `db.rollback()`.
 
 ---
 
-## 11. Error Handling & Debugging
+## 13. Errors
 
-Connection errors may show `�` if Psycopg decodes a message with the wrong encoding before a connection is established. If you know the message encoding, set `client_encoding` in `Setup`. For example, use `client_encoding='WIN1252'` only when the message is known to use Windows-1252; it is not correct for every Windows installation. This setting also affects successful sessions. By default it is unset, so existing connection behavior is unchanged.
+Caddix raises two kinds of errors:
 
-If PostgreSQL reports too many connections, check the server and role connection limits as well as other processes using the database. `max_connections` only limits how many idle connections Caddix keeps; it does not limit simultaneous connections. Idle connections are checked for expiry when acquired again.
+| Error | When | Example |
+|---|---|---|
+| `caddix.CaddixError` | The database or the connection reports a problem. | Syntax error, duplicate key, table missing, server unreachable, wrong password. |
+| `caddix.CaddixSessionError` | Caddix itself is used incorrectly. | `delete()` without filter, session already closed, unknown profile name. |
 
-Errors during SQL execution (such as syntax errors or constraint violations) and errors while opening a connection (server unreachable, wrong password, `too many clients`) are wrapped in a `CaddixError`; `e.orig` holds the original Psycopg exception, e.g. `psycopg.OperationalError`. Connection error messages never contain the connection string, even with `verbose=True`.
-
-By default, `verbose=False` is set to prevent SQL queries and sensitive parameters from unintentionally leaking into application logs or production outputs.
-
-When `verbose=True` is explicitly enabled (recommended during development and debugging), the error message contains:
-1. The exact SQL statement that failed.
-2. The parameters passed to the statement.
-3. The original psycopg exception class and message.
-
-When `verbose=False` (default), only the sanitized primary database error message is included in the exception text. The original exception object remains accessible via `e.orig`.
+The original psycopg error is available as `e.orig`, its SQLSTATE code as `e.orig.sqlstate`:
 
 ```python
-import caddix
+import psycopg
 
 try:
     with caddix.DatabaseSession() as db:
-        db.execute("SELECT * FROM non_existing_table WHERE id = %(id)s", id=123)
+        db.insert('users', email='alice@example.com')
+        db.commit()
 except caddix.CaddixError as e:
-    print("--- Caddix SQL Error ---")
-    print("Original Exception:", e.orig)
-    print("Full Debug Message:\n", e)
+    if isinstance(e.orig, psycopg.errors.UniqueViolation):
+        print('This email is already taken.')
+    else:
+        raise
 ```
 
-### Concurrency Errors (Deadlocks, Serialization, Timeouts)
+### See the failing SQL while developing
 
-Deadlocks, serialization failures, lock timeouts and statement timeouts are raised as `CaddixError`. The psycopg exception is available as `e.orig`, its SQLSTATE as `e.orig.sqlstate`:
+By default, error messages contain only the database's message, so passwords and personal data do not end up in logs. While developing, `verbose=True` adds the SQL statement and its values:
+
+```python
+caddix.Setup(databasename='shop', verbose=True)
+```
+
+> [!WARNING]
+> Do not use `verbose=True` in production. Error messages then contain the values of your queries, which may be personal data or secrets. Connection settings and passwords are never included.
+
+### Log every statement
+
+Caddix logs each statement at DEBUG level on the `caddix` logger. Values are only logged when `verbose=True`:
+
+```python
+import logging
+logging.basicConfig()
+logging.getLogger('caddix').setLevel(logging.DEBUG)
+```
+
+### Retrying after conflicts (advanced)
+
+When transactions run at the same time, PostgreSQL may cancel one of them. Roll back and repeat the whole transaction:
 
 | SQLSTATE | psycopg class (`e.orig`) | Cause |
 |---|---|---|
-| `40P01` | `psycopg.errors.DeadlockDetected` | Deadlock between transactions |
-| `40001` | `psycopg.errors.SerializationFailure` | Conflict under `REPEATABLE READ` / `SERIALIZABLE` |
-| `55P03` | `psycopg.errors.LockNotAvailable` | `lock_timeout` exceeded or `NOWAIT` lock not available |
-| `57014` | `psycopg.errors.QueryCanceled` | `statement_timeout` exceeded |
-
-The transaction is aborted afterwards. Roll back, then retry the whole transaction:
+| `40P01` | `DeadlockDetected` | Two transactions block each other. |
+| `40001` | `SerializationFailure` | Conflict under `REPEATABLE READ` / `SERIALIZABLE`. |
+| `55P03` | `LockNotAvailable` | `lock_timeout` exceeded. |
+| `57014` | `QueryCanceled` | `statement_timeout` exceeded. |
 
 ```python
-import caddix
-
 RETRYABLE = {'40P01', '40001'}
 
 def transfer(amount, src, dst, attempts=3):
@@ -890,102 +644,181 @@ def transfer(amount, src, dst, attempts=3):
                     raise
 ```
 
-### Windows Notes
+### Windows notes
 
-- **`localhost` can double the connect timeout.** `localhost` resolves to `::1` and `127.0.0.1`, and libpq tries both. Windows also does not fail fast on a closed port. If the server is unreachable, a connection attempt can take twice `connect_timeout`. Use `hostname='127.0.0.1'` for local servers if this matters.
-- **Console encoding.** Data is transferred correctly, but printing non-ASCII results to a redirected or piped console may use a legacy code page (e.g. cp1252) and garble the output. Set `PYTHONUTF8=1` or run `python -X utf8`.
+- `hostname='localhost'` can double the connect timeout when the server is unreachable, because both `::1` and `127.0.0.1` are tried. Use `'127.0.0.1'` for a local server.
+- If non-ASCII text looks garbled in a redirected console, run Python with `PYTHONUTF8=1` or `python -X utf8`. The data itself is correct.
+- Garbled connection error messages (`�`) can be fixed with `client_encoding`, e.g. `'WIN1252'`, but only if you know the server's message encoding.
 
-### Logging SQL Statements
+---
 
-Caddix logs each statement at DEBUG level on the `caddix` logger. Parameters are only logged when the profile uses `verbose=True`, so switching on DEBUG logging in production does not expose values by itself:
+## 14. Using Caddix in applications (advanced)
+
+### Where to call Setup
+
+Call `Setup` once, in one place, e.g. a `db.py` module that the rest of your application imports. It is fine if this code runs more than once with the same settings, which happens with:
+
+- `python main.py` where `main.py` calls `uvicorn.run("main:app")` (the file is loaded twice),
+- startup hooks that run per app instance, e.g. in tests,
+- notebook cells that are run again.
+
+### Web frameworks
+
+Caddix is synchronous (blocking). In async frameworks, run database code in a worker thread so the event loop is not blocked:
 
 ```python
-import logging
+# app.py (Litestar)
+from litestar import Litestar, get
+import caddix
+import db  # registers the profile
 
-logging.basicConfig()
-logging.getLogger('caddix').setLevel(logging.DEBUG)
+@get("/users", sync_to_thread=True)   # runs in a worker thread
+def list_users() -> list[dict]:
+    with caddix.DatabaseSession() as session:
+        return session.select_all('users')
+
+app = Litestar([list_users], on_shutdown=[lambda: caddix.PGPool.close_all()])
 ```
 
-### Session Validation Errors (`CaddixSessionError`)
+> [!NOTE]
+> Wrap `close_all` in a `lambda` for Litestar: Litestar passes the app object to hook functions that accept an argument, and `close_all` would take it as a profile name. `close_all()` also runs automatically when Python exits, so the hook is optional.
 
-Logical errors (e.g. registering a profile name twice, calling `select_many()` without a size, `update()`/`delete()` without filters and without `allow_all=True`, or missing columns during batch updates) raise a `CaddixSessionError`:
+### Threads
+
+- Every thread may open its own sessions at the same time; the pool is thread-safe.
+- One session may be used by several threads **one after another** (e.g. with `asyncio.to_thread`).
+
+> [!WARNING]
+> Never use one session from several threads **at the same time**. They share one cursor, so results and errors would get mixed up. Open one session per thread or task.
+
+### Several processes
+
+Each process has its own connection pool. This works automatically for worker processes of uvicorn, gunicorn (also with `--preload`), Celery and `multiprocessing`, whether they are started fresh or forked from a parent process.
+
+> [!IMPORTANT]
+> A session opened **before** a process is forked belongs to the parent process. Using it in the child raises `CaddixSessionError`. Open a new session in the child. Registered profiles are inherited and can be used directly.
+
+### PgBouncer
+
+PgBouncer is a connection pooler that often sits between applications and PostgreSQL. In **transaction mode**, consecutive transactions of one session can run on different server connections. If your PgBouncer does not support prepared statements (versions before 1.21, or `max_prepared_statements = 0`), errors like `prepared statement "_pg3_0" does not exist` appear. Turn prepared statements off for that profile:
 
 ```python
+caddix.Setup(databasename='shop', hostname='pgbouncer.internal', port=6432, prepare_threshold=None)
+```
+
+### Session settings (`SET`)
+
+Settings changed with `SET` (e.g. `SET search_path`, `SET statement_timeout`), temporary tables, advisory locks and `LISTEN` end with the session that created them, because the pool cleans each connection before it is reused (`reset_on_release=True`). To make a setting apply to every session of a profile, use `options`:
+
+```python
+caddix.Setup(databasename='shop', options='-c statement_timeout=30000 -c lock_timeout=2000')
+```
+
+For a single transaction, `SET LOCAL ...` is the cleanest choice.
+
+---
+
+## 15. How the connection pool works (advanced)
+
+Opening a database connection takes time. Caddix therefore keeps connections open in a **pool** and reuses them:
+
+1. A session takes an idle connection from the pool, or opens a new one if none is available. It never waits.
+2. When the session ends, it rolls back what was not committed, cleans the connection (`DISCARD ALL`, see `reset_on_release`) and puts it back.
+3. The next session reuses it.
+
+There is one pool per profile and per process.
+
+| Setting | Meaning |
+|---|---|
+| `max_connections` | How many **idle** connections are kept. Extra connections are closed when returned. |
+| `ttl` | Maximum age of a connection in seconds, counted from when it was opened. Older connections are replaced the next time they are taken from the pool. It is not an idle timeout. |
+| `pre_ping` | Test each pooled connection with `SELECT 1` before use. Costs one round trip per session. |
+| `reset_on_release` | Clean each connection with `DISCARD ALL` before reuse. Costs one round trip per session; `False` skips it. |
+
+> [!WARNING]
+> `max_connections` does **not** limit how many connections are open at the same time. With 200 parallel sessions, Caddix opens 200 connections. If that exceeds the server's limit, new sessions fail with `CaddixError` ("too many clients"). Limit parallelism in your application (e.g. the size of a thread pool) or put PgBouncer in front of the database.
+
+**Connections closed by the server.** After a server restart or a network timeout, an idle pooled connection may be dead without anybody noticing. Without `pre_ping`, the first query of the next session using it fails with `CaddixError`; the dead connection is then discarded and later sessions work again. With `pre_ping=True` it is detected and replaced before use.
+
+**Closing the pool.** `caddix.PGPool.close_all()` closes all idle connections (`close_all('name')` only those of one profile) and returns how many were closed. Connections in use are not affected. It runs automatically when Python exits.
+
+**A raw connection.** If you need a plain psycopg connection outside the pool:
+
+```python
+with caddix.PGPool('default') as pool:
+    con = pool.single_connect()   # not pooled: you must close it
 try:
-    with caddix.DatabaseSession() as db:
-        db.select_many('users', size=None)
-except caddix.CaddixSessionError as e:
-    print("Session Error:", e)
+    print(con.execute("SELECT version()").fetchone())
+finally:
+    con.close()
 ```
 
 ---
 
-## 12. Complete Real-World Example
-
-Here is a full, end-to-end example demonstrating user management with Caddix:
+## 16. Complete example
 
 ```python
+import os
 from dataclasses import dataclass
+
+import psycopg
 import caddix
 
-# 1. Setup Database Connection
 caddix.Setup(
-    databasename='myapp',
-    username='postgres',
-    password='secretpassword',
+    databasename='shop',
+    username='shop_user',
+    password=os.environ['DB_PASSWORD'],
     hostname='localhost',
-    port=5432,
     application_name='user_service',
-    ttl=20
 )
 
-# 2. Define Domain Dataclass
+
 @dataclass
 class User:
     id: int
-    username: str
+    name: str
     email: str
-    role: str
-    active: bool
 
-def register_user(username: str, email: str, role: str = 'member') -> int:
+
+def register_user(name: str, email: str) -> int:
     with caddix.DatabaseSession() as db:
-        # Check if email is already taken
-        if db.exists('users', email=email):
-            raise ValueError(f"Email '{email}' is already registered.")
+        try:
+            row = db.insert('users', returning='id', name=name, email=email)
+            db.commit()
+            return row['id']
+        except caddix.CaddixError as e:
+            if isinstance(e.orig, psycopg.errors.UniqueViolation):
+                raise ValueError(f'{email} is already registered') from None
+            raise
 
-        # Insert new user and fetch generated ID
-        result = db.insert('users', returning='id', username=username, email=email, role=role, active=True)
-        db.commit()
-        return result['id']
 
-def get_active_admins() -> list[User]:
-    # Query directly into Dataclass instances
+def active_users() -> list[User]:
     with caddix.DatabaseSession(cursor_factory=caddix.class_row(User)) as db:
-        return db.select_all('users', role='admin', active=True)
+        return db.select_all('users', columns='id, name, email', active=True)
 
-def import_user_batch(user_records: list[dict]) -> int:
+
+def import_users(rows: list[dict]) -> int:
     with caddix.DatabaseSession() as db:
-        # High-speed COPY ingestion
-        count = db.insert_batch('users', user_records)
+        count = db.insert_batch('users', rows)
         db.commit()
         return count
 
-# Run workflow
-if __name__ == '__main__':
-    new_id = register_user('marcus', 'marcus@example.com', role='admin')
-    print(f"Registered admin with ID {new_id}")
 
-    admins = get_active_admins()
-    for admin in admins:
-        print(f"Admin: {admin.username} ({admin.email})")
+if __name__ == '__main__':
+    new_id = register_user('Alice', 'alice@example.com')
+    for user in active_users():
+        print(user.id, user.name)
 ```
+
+> [!TIP]
+> Checking `exists()` first and inserting afterwards can still fail when two requests run at the same time. Letting the database refuse the duplicate (a unique constraint) and handling `UniqueViolation`, as above, is the reliable way.
 
 ---
 
-## 13. Related Documentation
+## Further reading
 
-- [**API Reference**](https://github.com/MarcusGros/caddix/blob/main/docs/API_REFERENCE.md): Full technical reference of all classes, methods, parameters, and exceptions.
-- [**Architecture & Internals**](https://github.com/MarcusGros/caddix/blob/main/docs/ARCHITECTURE.md): Component mapping, lifecycle workflows, and security architecture.
-- [**Developer & Contributor Guide**](https://github.com/MarcusGros/caddix/blob/main/docs/DEVELOPER_GUIDE.md): Setup instructions, testing guidelines, and conventions for contributors.
-- [**Changelog**](https://github.com/MarcusGros/caddix/blob/main/CHANGELOG.md): Release history, breaking changes, and migration notes.
+- [API Reference](API_REFERENCE.md): every method with parameters, return values and errors.
+- [Architecture](ARCHITECTURE.md): how Caddix works internally.
+- [Developer Guide](DEVELOPER_GUIDE.md): contributing, tests, conventions.
+- [AI Context](AI_CONTEXT.md): compact project facts for AI assistants.
+- [Changelog](../CHANGELOG.md): what changed in each version.

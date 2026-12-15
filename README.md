@@ -2,102 +2,107 @@
   <img src="https://raw.githubusercontent.com/MarcusGros/caddix/main/caddix.jpeg" alt="Caddix Logo" width="320" />
 </p>
 
-# Caddix - PostgreSQL Connection Assistant 
+# Caddix
 
-**Caddix** is a lightweight, high-performance Python helper library built on top of [psycopg 3](https://www.psycopg.org/psycopg3/docs/) designed to make interacting with PostgreSQL databases easier, faster, and safer.
+**Caddix makes working with PostgreSQL from Python simple and safe.**
 
----
+You register your database once, then read and write rows with plain Python methods such as `select_all`, `insert` and `update`. Caddix takes care of connections, writes the SQL for everyday tasks safely, and never saves anything by accident. When you need the full power of SQL, you can still write it yourself.
 
-## 🚀 Key Features & Advantages
-
-- **Boilerplate-Free CRUD**: High-level Python methods for querying, inserting, updating, and deleting rows without writing raw SQL strings for simple tasks.
-- **Built-in Connection Pooling**: Thread-safe pool that reuses open connections. On reuse it discards closed, broken or expired (`ttl`) connections and opens new ones as needed; optional `pre_ping` detects connections the server has closed.
-- **Transaction Safety (Rollback-by-Default)**: Sessions automatically roll back uncommitted changes when exiting context manager blocks or on unhandled exceptions.
-- **Accident Protection**: `update()` and `delete()` without WHERE filters refuse to run unless you pass `allow_all=True`.
-- **SQL-Injection Safe**: Secure SQL generation using `psycopg.sql.Identifier` and strict parameter binding.
-- **Blazing Fast Mass Ingestion**: `insert_batch` leverages native PostgreSQL `COPY FROM STDIN` streaming for inserting thousands of records in milliseconds.
-- **Rich Row Factories**: Easily map rows to Python `dict`, `tuple`, `namedtuple`, or custom `@dataclass` objects.
-- **Keyword-Friendly**: Automatically handles Python reserved words in column names (e.g. `_from`, `_class`, `_import`).
+Caddix is built on [psycopg 3](https://www.psycopg.org/psycopg3/docs/), the standard PostgreSQL driver for Python. It is not an ORM: you work with tables and rows, not with mapped classes.
 
 ---
 
-## 📦 Installation & Requirements
+## Why Caddix?
 
-Caddix requires **Python 3.10+**. The database driver **psycopg (version 3.x)** is automatically installed as a core dependency.
+- **Less code**: `db.select_all('users', active=True)` instead of cursor handling and SQL strings.
+- **Nothing is saved by accident**: changes are only stored when you call `commit()`. If an error happens, everything is rolled back.
+- **Safe against SQL injection**: table names, column names and values are always passed safely.
+- **Safe against mistakes**: `update()` and `delete()` refuse to change a whole table unless you pass `allow_all=True`.
+- **Fast**: open connections are reused, and `insert_batch` loads large amounts of data with PostgreSQL's `COPY`.
+- **Works in real applications**: thread-safe, works with multiple worker processes, web frameworks and PgBouncer.
 
-### Using `pip`
+---
+
+## Installation
+
+Requires **Python 3.10+** and a PostgreSQL server.
 
 ```bash
 pip install caddix
-```
-
-### Using `uv` (Recommended)
-
-```bash
+# or
 uv add caddix
 ```
 
-> 💡 **Performance Note**: For optimal performance without needing a local C compiler, you can optionally install the pre-compiled binary PostgreSQL driver via `pip install "psycopg[binary]"` or `uv add "psycopg[binary]"`.
+The PostgreSQL driver `psycopg` is installed automatically.
 
 ---
 
-## ⚡ Quickstart Guide
-
-Here is a 30-second quickstart demonstrating how simple it is to configure and use Caddix:
+## Quick start
 
 ```python
 import caddix
 
-# 1. Configure the database connection
+# 1. Tell Caddix how to reach your database (once, at program start)
 caddix.Setup(
-    databasename='app_db',
-    username='postgres',
-    password='mysecretpassword',
+    databasename='shop',
+    username='shop_user',
+    password='secret',
     hostname='localhost',
-    port=5432
 )
 
-# 2. Open a session and execute queries
+# 2. Open a session and work with your data
 with caddix.DatabaseSession() as db:
-    # SQL-free query: fetches a single row as a dictionary
-    user = db.select_one('users', id=1)
-    print("User found:", user)
+    db.insert('users', name='Alice', email='alice@example.com')
+    db.commit()                                   # save the change
 
-    # Insert a new record and commit
-    db.insert('logs', message='User 1 logged in')
-    db.commit()
+    user = db.select_one('users', email='alice@example.com')
+    print(user['name'])                           # Alice
+
+    admins = db.select_all('users', role='admin', active=True)
+```
+
+> [!IMPORTANT]
+> Changes are only saved when you call `db.commit()`. At the end of the `with` block, everything not committed is undone. This keeps half-finished changes out of your database.
+
+Need something more complex? Write SQL with placeholders:
+
+```python
+with caddix.DatabaseSession() as db:
+    top = db.execute_fetchall(
+        "SELECT name, score FROM users WHERE score > %(min)s ORDER BY score DESC LIMIT 10",
+        min=100,
+    )
 ```
 
 ---
 
-## 📚 Documentation & Deep Dives
+## Documentation
 
-For in-depth guides, complete API listings, and developer documentation, explore our documentation suite:
-
-- [**User Guide & Manual**](https://github.com/MarcusGros/caddix/blob/main/docs/USER_GUIDE.md): Comprehensive walkthrough covering configuration, connection pooling, transactions, raw SQL, CRUD helpers, bulk operations, stored procedures, and row factories.
-- [**API Reference**](https://github.com/MarcusGros/caddix/blob/main/docs/API_REFERENCE.md): Full technical reference of all classes, methods, parameters, and exceptions.
-- [**Architecture & Internals**](https://github.com/MarcusGros/caddix/blob/main/docs/ARCHITECTURE.md): Component mapping, lifecycle workflows, and security architecture.
-- [**Developer & Contributor Guide**](https://github.com/MarcusGros/caddix/blob/main/docs/DEVELOPER_GUIDE.md): Setup instructions, testing guidelines, and conventions for contributors.
-- [**Changelog**](https://github.com/MarcusGros/caddix/blob/main/CHANGELOG.md): Release history, breaking changes, and migration notes.
-
----
-
-## 🧪 Testing
-
-- The standard suite and four stress tests passed on Linux across all 15 combinations of Python 3.10–3.14 and PostgreSQL 16–18.
-- Stress tests cover sequential and parallel CRUD, batch operations, SQL and fetch helpers, functions, procedures, metadata, transactions, error recovery and connection pool reuse.
-- A Windows smoke test of version 1.1.1 (Windows 11, Python 3.12 and 3.14, PostgreSQL 18) passed 18 of 19 checks; the one failure was a pooled connection closed by the server, which `pre_ping=True` now handles.
-- These tests do not cover every scenario, sustained load, multiple processes or macOS. See the [Developer Guide](https://github.com/MarcusGros/caddix/blob/main/docs/DEVELOPER_GUIDE.md) for results and limitations.
+| Document | For |
+|---|---|
+| [User Guide](https://github.com/MarcusGros/caddix/blob/main/docs/USER_GUIDE.md) | Learning Caddix step by step, beginner-friendly. |
+| [API Reference](https://github.com/MarcusGros/caddix/blob/main/docs/API_REFERENCE.md) | Every method with parameters, return values and errors. |
+| [Architecture](https://github.com/MarcusGros/caddix/blob/main/docs/ARCHITECTURE.md) | How Caddix works internally. |
+| [Developer Guide](https://github.com/MarcusGros/caddix/blob/main/docs/DEVELOPER_GUIDE.md) | Contributing, running tests, conventions. |
+| [AI Context](https://github.com/MarcusGros/caddix/blob/main/docs/AI_CONTEXT.md) | Compact project facts for AI assistants and coding agents. |
+| [Changelog](https://github.com/MarcusGros/caddix/blob/main/CHANGELOG.md) | What changed in each version. |
 
 ---
 
-## 👤 Author & License
+## Tested with
+
+- Python 3.10 to 3.14 and PostgreSQL 16 to 18 on Linux (CI runs every combination).
+- Threads and multiple processes (fork and spawn) in the test suite; gunicorn, uvicorn, Litestar and PgBouncer in manual tests.
+- Windows: a manual smoke test (version 1.1.1) and the full test suite under Wine (version 1.2.1). macOS is not tested.
+
+Details and limits: [Developer Guide](https://github.com/MarcusGros/caddix/blob/main/docs/DEVELOPER_GUIDE.md).
+
+---
+
+## Author and license
 
 - **Author**: Marcus Gros
-- **Copyright**: 2026 Marcus Gros
-- **License**: [MIT](https://github.com/MarcusGros/caddix/blob/main/LICENSE)
-
-Have fun building fast, secure PostgreSQL applications with **Caddix**! 🐘
+- **License**: [MIT](https://github.com/MarcusGros/caddix/blob/main/LICENSE), Copyright 2026 Marcus Gros
 
 ---
 

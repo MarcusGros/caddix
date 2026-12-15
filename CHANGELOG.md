@@ -24,7 +24,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `select_one()`, `select_scalar()` and `select_many()` add `LIMIT`; `exists()` uses `SELECT EXISTS`.
 
 ### Documentation
-- `exists()` in an aborted transaction.
+- Documentation rewritten to be beginner-friendly; new `docs/AI_CONTEXT.md` for AI assistants.
 
 ## [1.2.0] - 2026-12-02
 

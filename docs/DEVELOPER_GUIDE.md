@@ -1,182 +1,93 @@
-# Caddix - Developer Guide & Internals
+# Caddix Developer Guide
 
-This document is intended for **developers and maintainers** who want to contribute to the **Caddix** codebase, implement new features, or understand its internal architecture and execution flows.
-
----
-
-## 1. Architectural Overview & Design Principles
-
-Caddix is designed as a lightweight, high-performance abstraction layer built on top of `psycopg 3`. Its primary goal is to provide developers with maximum speed, safety, and productivity without compromising the full power and flexibility of PostgreSQL.
-
-### Core Principles:
-1. **No Heavy ORM Overhead**: Caddix deliberately avoids complex ORM layers, session-state tracking, and identity maps. It remains lightweight and close to raw SQL.
-2. **Rollback-by-Default**: Every operation inside a `DatabaseSession` context block is rolled back upon exit (`con.rollback()`), unless explicitly committed via `db.commit()`.
-3. **Thread Safety**: Connection pools are built on Python's standard `queue.Queue`, providing safe concurrent access across threads.
-4. **Strict SQL Injection Prevention**: Dynamic queries are constructed strictly using `psycopg.sql.Identifier` for identifiers and parameterized placeholders (`%(w0)s`, `%(p0)s`, etc.) for values.
-5. **PostgreSQL-Native Capabilities**: Direct utilization of PostgreSQL-specific features such as `COPY FROM STDIN` for ultra-fast bulk inserts and `ON CONFLICT DO UPDATE` for atomic upserts.
+For people who change Caddix itself: setup, rules, tests and releases. How the code works is described in [Architecture](ARCHITECTURE.md).
 
 ---
 
-## 2. Project Structure & Module Responsibilities
+## 1. Rules for code changes
+
+These rules are binding. Changes that break them are not accepted.
+
+> [!IMPORTANT]
+> 1. **Narrow exceptions only.** Never `except Exception` or bare `except`. Catch explicit types such as `psycopg.Error`, `queue.Empty`, `queue.Full`, `OSError`.
+> 2. **Safe SQL only.** Identifiers via `psycopg.sql.Identifier`, values via placeholders. Never build SQL with f-strings or string concatenation.
+> 3. **Rollback by default.** No autocommit, isolation-level or read-only modes; nothing is committed implicitly.
+> 4. **Destructive calls need consent.** `update()` and `delete()` without filters require `allow_all=True`.
+> 5. **One pool per profile name.** A name keeps its first registration; identical re-registration is a no-op, different settings raise. Do not change the pool design without the maintainer's agreement.
+> 6. **Row factory hygiene.** A method that changes `cur.row_factory` restores it in `finally`.
+> 7. **`verbose` stays `False` by default** and connection errors never contain the DSN.
+
+- New public `DatabaseSession` method: document it in [USER_GUIDE.md](USER_GUIDE.md), [API_REFERENCE.md](API_REFERENCE.md) and [AI_CONTEXT.md](AI_CONTEXT.md), and add a CHANGELOG entry.
+- CHANGELOG entries are short, one line per change, and state only what changed.
+- Follow PEP 8 and keep type hints in signatures.
+
+---
+
+## 2. Project layout
 
 ```
-caddix/
-├── caddix/
-│   ├── __init__.py       # Package entry point, versioning, public exports (__all__)
-│   ├── base.py           # DatabaseSession
-│   ├── errors.py         # CaddixError, CaddixSessionError
-│   ├── config.py         # Configs (Setup) – Configuration storage & DSN building
-│   ├── pool.py           # PGPool – Connection lifecycle & queue management
-│   └── utils.py          # SQL query builders & helper functions
-├── Tests/
-│   ├── test_batch_bulk.py
-│   ├── test_config_pool.py
-│   ├── test_crud_operations.py
-│   ├── test_processes.py # per-process pools, fork, spawn, close_all, clean exit
-│   ├── test_functions_procedures.py
-│   ├── test_pool_hygiene.py # DISCARD ALL reset, LIMIT/EXISTS transfer, prepare_threshold, opt-in PgBouncer
-│   ├── test_provocation_edge_cases.py
-│   ├── test_row_factories.py
-│   ├── test_security_penetration.py
-│   ├── test_session_basics.py
-│   ├── test_stress_concurrency.py
-│   └── test_stress.py    # opt-in, CADDIX_STRESS=1
-├── docs/                 # User guide, API reference, architecture & developer documentation
-│   ├── API_REFERENCE.md
-│   ├── ARCHITECTURE.md
-│   ├── DEVELOPER_GUIDE.md
-│   └── USER_GUIDE.md
-├── pyproject.toml        # Project configuration, dependencies & build metadata (PEP 621)
-└── README.md             # Project overview, key features & quickstart guide
+caddix/                 library code (see Architecture)
+Tests/
+├── testhelpers.py      fresh_setup(): re-register a test profile (tests only)
+├── test_session_basics.py, test_crud_operations.py, test_batch_bulk.py,
+│   test_functions_procedures.py, test_row_factories.py, test_config_pool.py
+├── test_security_penetration.py, test_provocation_edge_cases.py, test_stress_concurrency.py
+├── test_processes.py   per-process pools, fork, spawn, close_all, clean exit
+├── test_pool_hygiene.py  DISCARD ALL reset, LIMIT/EXISTS transfer, prepare_threshold, opt-in PgBouncer
+└── test_stress.py      opt-in stress tests (CADDIX_STRESS=1)
+docs/                   USER_GUIDE, API_REFERENCE, ARCHITECTURE, DEVELOPER_GUIDE, AI_CONTEXT
+CHANGELOG.md            Keep a Changelog format
+pyproject.toml          metadata and dependencies (uv / PEP 621)
 ```
-
-### Module Responsibilities in Detail:
-
-- **`caddix/config.py` (`Configs` / `Setup`)**:
-  - Stores database configurations in the private class-level dict `Configs._configs`, keyed by unique configuration names (default: `'default'`). Each profile is stored as a `MappingProxyType`. `Configs.configs` is a read-only `MappingProxyType` view of that dict and is what the rest of the library reads.
-  - Refuses a second registration of an existing name with `CaddixSessionError` (check and insert under `Configs._lock`). Item assignment on an instance (`__setitem__`) always raises; read access (`[]`, `in`, `len`, `get`) is allowed.
-  - Constructs libpq key/value connection strings with `psycopg.conninfo.make_conninfo` (`dbname=... user=... host=... port=... connect_timeout=... application_name=...`).
-
-- **`caddix/pool.py` (`PGPool`)**:
-  - Manages dedicated connection queues (`queue.Queue`) per configuration name in the class attribute `PGPool.queues`.
-  - Pairs each connection (`psycopg.Connection`) with an expiration timestamp (`expire = time.time() + ttl`).
-  - Handles automatic reconnection and cleanup when a pooled connection has expired.
-
-- **`caddix/base.py` (`DatabaseSession`)**:
-  - The primary interface for database interactions.
-  - Manages the lifecycle of connection (`con`) and cursor (`cur`, `psycopg.Cursor`).
-  - Implements the Python context manager protocol (`__enter__`, `__exit__`).
-  - Implements all CRUD, SELECT, fetch, batch, and function/procedure execution methods.
-
-- **`caddix/utils.py`**:
-  - `build_select_query(con, tablename, columns, **kwargs)`: Builds a parameterized SELECT query using `psycopg.sql.Identifier` and dynamic parameter mapping.
-  - `build_call_func_query(con, funcname, as_table, *args, **kwargs)`: Constructs safe stored function calls (`SELECT * FROM fn(...)` or `SELECT fn(...)`) supporting positional and named parameters.
-  - `build_call_proc_query(con, procname, *args, **kwargs)`: Constructs safe stored procedure calls (`CALL proc(...)`).
-  - `build_insert_query`, `build_update_query`, `build_delete_query`, `build_update_batch_query`, `build_upsert_batch_query`: CRUD and batch statement builders.
-  - `get_column_names(db, tablename)`: Reads column names from `information_schema` (used by tests).
 
 ---
 
-## 3. Internal Data Flows & Lifecycles
+## 3. Setup
 
-### 3.1 Initialization and Connection Retrieval
-```
-Application -> DatabaseSession(configname)
-                    |
-                    v
-                 PGPool(configname)
-                    |
-                    +--> Retrieves (con, expire) from queue.Queue
-                    |    If queue is empty: connects via psycopg.connect(dsn), expire = now + ttl
-                    |    Skips + closes candidates that are closed/broken, expired (expire < now),
-                    |    not resettable to IDLE, or (pre_ping=True) fail SELECT 1
-                    |
-                    v
-                 DatabaseSession binds active con & cur
-```
-
-### 3.2 Dynamic Query Generation (`build_select_query`)
-When calling `select_all('users', columns=['id', 'name'], active=True, deleted_at=None)`:
-1. `columns` are transformed into `sql.Identifier('id'), sql.Identifier('name')`.
-2. `tablename` is formatted as `sql.Identifier('users')`.
-3. `kwargs` are iterated:
-   - If the value is `None`, `sql.SQL("{} IS NULL").format(sql.Identifier(col))` is generated.
-   - Otherwise, a secure parameter key (`w0`, `w1`, ...) is generated: `sql.SQL("{} = %(w0)s").format(sql.Identifier(col))`.
-4. The final query object is rendered via `query.as_string(con)` and executed with the parameter mapping dictionary.
-
-### 3.3 Python Reserved Keywords Handling (`_strip_underscore`)
-Python syntax does not allow reserved keywords like `from`, `class`, or `type` as direct keyword arguments in function calls.
-`DatabaseSession._strip_underscore(kwargs)` (formerly `__kwargs__`, still available as an alias) inspects all passed keys:
-- If a key starts with `_` (e.g. `_from`), the leading underscore is stripped (`from`) and mapped accordingly.
-- Only keyword arguments are stripped. Dicts (`values=`, `where=`, batch rows) are used verbatim; `DatabaseSession._merge_columns` combines a dict with stripped keywords and raises `CaddixSessionError` on a column given in both.
-
----
-
-## 4. Bulk Operations & Performance Internals
-
-### 4.1 `insert_batch`
-- **Streaming Mode (`returning=None`)**:
-  Utilizes PostgreSQL's native streaming protocol via `with self.cur.copy("COPY table (col1, col2) FROM STDIN") as copy:`.
-  Calls `copy.write_row(...)` for each record. This eliminates SQL parsing overhead on the database server and provides maximum ingestion throughput.
-- **Returning Mode (`returning='id'`)**:
-  Falls back to parameterized `self.executemany("INSERT INTO table ... RETURNING id", values)` and returns the fetched rows.
-
-### 4.2 `upsert_batch`
-Builds a parameterized atomic statement:
-`INSERT INTO {table} ({cols}) VALUES ({vals}) ON CONFLICT ({conf}) DO UPDATE SET {set_clause}`
-where `set_clause` maps each non-conflict column to `col = EXCLUDED.col`.
-
----
-
-## 5. Exception Architecture
-
-- **`CaddixError`**:
-  Raised by `execute()` and `executemany()` whenever a database or driver error occurs.
-  - `e.orig`: The underlying `psycopg.Error` instance.
-  - Output: Displays the executed SQL query, parameter values, and error category when `verbose=True` (default is `verbose=False` to prevent sensitive query leaks in production).
-- **`CaddixSessionError`**:
-  Raised for logical or usage errors within the session (e.g. a duplicate profile name in `Setup`, `update()`/`delete()` without filters and without `allow_all=True`, missing required keys in batch updates or invalid arguments).
-- **Logging**: `execute()`, `executemany()` and the COPY path of `insert_batch()` log the statement at DEBUG level on the `caddix` logger (guarded by `log.isEnabledFor`). Parameters are only logged when the profile has `verbose=True`.
-- **`exists()`**: Runs `SELECT EXISTS (...)`. A missing table raises `CaddixError` like any failed statement; there is no savepoint.
-- **Pool hygiene**: `PGPool.release()` runs `DISCARD ALL` when the profile has `reset_on_release=True` (default). Opt-in PgBouncer test: `CADDIX_PGBOUNCER_PORT=<port> uv run pytest Tests/test_pool_hygiene.py`.
-
----
-
-## 6. Development Environment & Testing
-
-The project uses **[uv](https://docs.astral.sh/uv/)** as its environment and package manager.
-
-### Prerequisites:
-- Python 3.10 or higher.
-- A running PostgreSQL instance (e.g., `localhost:5432`).
-- A test database configured with credentials matching your test configuration.
-
-### Setup Development Environment:
-```bash
-# Create virtual environment and install all dependencies including dev tools:
-uv sync --extra dev
-```
-
-### Running Tests:
-The integration tests drop and recreate tables and other objects in the
-`caddix` database on `localhost:5432` using the `caddix` user and password.
-Use a dedicated disposable test database, never a database containing valuable data.
+The project uses [uv](https://docs.astral.sh/uv/).
 
 ```bash
-# Run full test suite with pytest:
-uv run pytest
+uv sync --extra dev   # create the environment with pytest
+uv run pytest      # run the tests
+uv build           # build sdist and wheel
+```
 
-# Run it against another local server on localhost, e.g. a PostgreSQL 18 test cluster on port 5518:
+> [!NOTE]
+> The extra `c` (and `uv sync --all-extras`) installs `psycopg[c]`, which needs a C compiler and PostgreSQL headers. It is not needed for development.
+
+---
+
+## 4. Running tests
+
+> [!CAUTION]
+> The tests drop and create tables, schemas and procedures. Use a **disposable** database, never one with valuable data.
+
+Default target: database `caddix` on `localhost:5432`, user and password `caddix`.
+
+| Command | Runs |
+|---|---|
+| `uv run pytest` | standard suite |
+| `CADDIX_TEST_PORT=5518 uv run pytest` | standard suite against another local server (e.g. a PostgreSQL 18 test cluster) |
+| `CADDIX_STRESS=1 uv run pytest -q Tests/test_stress.py` | stress tests |
+| `CADDIX_PGBOUNCER_PORT=6433 uv run pytest Tests/test_pool_hygiene.py` | PgBouncer test (transaction mode, ideally `max_prepared_statements = 0`) |
+
+Fork-based tests are skipped automatically on platforms without `os.fork()` (Windows).
+
+**Several PostgreSQL versions locally.** Create a throwaway cluster with the binaries of the wanted version:
+
+```bash
+initdb -D /tmp/pg18 -U caddix --auth=trust
+pg_ctl -D /tmp/pg18 -o "-p 5518 -c unix_socket_directories='' -c listen_addresses=127.0.0.1" start
+createdb -h 127.0.0.1 -p 5518 -U caddix caddix
 CADDIX_TEST_PORT=5518 uv run pytest
-
-# Or run with standard unittest:
-uv run python -m unittest discover -s Tests
 ```
 
-### Standard test results
+**CI** (`.github/workflows/ci.yml`) runs the standard suite and the stress tests for Python 3.10–3.14 × PostgreSQL 16–18 on Linux.
 
-The standard suite currently contains 131 tests (plus 4 opt-in stress tests). The
-results below were recorded for version 1.1.1, which had 85 tests.
+### Recorded results
+
+The standard suite currently contains 163 tests (plus 4 opt-in stress tests and 1 opt-in
+PgBouncer test). The matrix below was recorded for version 1.1.1, which had 85 tests.
 
 On 2026-11-24, the standard pytest suite was run on Linux for every combination
 of the Python and PostgreSQL versions below. Each run used a fresh database in
@@ -197,7 +108,7 @@ PostgreSQL 18. These results cover this Linux environment, not Windows or macOS.
 The CI configuration covers Python 3.10–3.14 against PostgreSQL 16–18; consult
 GitHub Actions for actual CI results.
 
-### Windows smoke test (version 1.1.1)
+#### Windows smoke test (version 1.1.1)
 
 A manual smoke test was run on Windows 11 (10.0.26200) with Python 3.14.6 and
 3.12.13 (via `uv`), psycopg 3.3.9 (`binary`, bundled libpq 18.0.4) and
@@ -229,7 +140,7 @@ on both Python versions; 18 of 19 checks passed. Source: GitHub issue #7.
 The automated test suite has not been run on real Windows. See the Windows notes in
 the user guide for the `localhost` timeout and console encoding.
 
-### Windows emulation with Wine (version 1.2.1)
+#### Windows emulation with Wine (version 1.2.1)
 
 The suite was run with the official Windows embeddable Python 3.12.10 and the Windows
 wheels of psycopg 3.3.10 (`binary`) under Wine 9.0 on Linux, against the local
@@ -245,16 +156,7 @@ x86_64-pc-windows-msvc --python-version 3.12 "psycopg[binary]" pytest`, add
 Wine prints "unrecognized win32 error code: 127" on SSL connections, also without
 caddix; it is harmless.
 
-### Writing tests
-
-- Assert the exact outcome, not just "no error" or "some error": compare return values, check `e.orig` against the specific `psycopg.errors` class, and verify persisted state in a new session.
-- Rollback-by-default hides side effects: a successful `DROP` or `UPDATE` inside a failing session is undone anyway, so "the table still exists" proves nothing. Prove injection safety via the "does not exist" error that names the whole payload.
-- Identify pooled connections by `pg_backend_pid()`, not by Python `id()`, which can be reused.
-- Do not rely on row order without `ORDER BY`; use `assertCountEqual` or dicts.
-- Run worker threads through `ThreadPoolExecutor` and call `future.result()` so failures surface; never catch broad exceptions.
-- Mutation check: break a line of library code on purpose and confirm at least one test fails.
-
-### Stress tests
+### Stress tests (opt-in)
 
 The stress tests exercise database operations repeatedly and in parallel. They
 are disabled by default locally and run separately in each CI matrix job.
@@ -303,26 +205,35 @@ concurrency pattern. They do not test multiple processes, sustained load,
 Windows or macOS, and cannot guarantee stability for every workload. Check
 GitHub Actions separately for actual CI results.
 
-### Building the Package:
-```bash
-uv build
-```
+## 5. Writing tests
+
+- Assert the exact outcome, not just "no error" or "some error": compare return values, check `e.orig` against the specific `psycopg.errors` class, and verify persisted state in a new session.
+- Rollback-by-default hides side effects: a successful `DROP` or `UPDATE` inside a failing session is undone anyway, so "the table still exists" proves nothing. Prove injection safety via the "does not exist" error that names the whole payload.
+- Identify pooled connections by `pg_backend_pid()`, not by Python `id()`, which can be reused.
+- Do not rely on row order without `ORDER BY`; use `assertCountEqual` or dicts.
+- Run worker threads through `ThreadPoolExecutor` and call `future.result()` so failures surface; never catch broad exceptions.
+- Mutation check: break a line of library code on purpose and confirm at least one test fails.
 
 ---
 
-## 7. Contribution & Coding Guidelines
+## 6. Releases
 
-1. **Row Factory Hygiene**:
-   Methods that temporarily alter `self.cur.row_factory` (e.g. `fetchscalar`, `fetchlist`, `fetchdict`) **must** restore the cursor's original factory after retrieving results.
-2. **Security First**:
-   Never use raw string interpolation (e.g. `f"SELECT {col} FROM {table}"`) without proper `psycopg.sql.Identifier` wrapping and parameterized values.
-3. **Documentation**:
-   Every new public method added to `DatabaseSession` must be documented in `docs/USER_GUIDE.md` with usage examples and in `docs/API_REFERENCE.md`.
-4. **Narrow Exceptions Only**:
-   Never catch `Exception` or other broad types. Catch explicit types such as `psycopg.Error`, `queue.Empty` or `queue.Full`.
-5. **One Registration per Profile Name**:
-   `Setup` keeps the first registration of a name: identical settings again are a no-op, different settings raise. Tests register profiles through `Tests/testhelpers.py::fresh_setup`, which removes an earlier registration from the private `Configs._configs` and closes its idle connections first; never use that pattern in library code.
-6. **Destructive Defaults**:
-   Operations that can affect a whole table without filters (`update()`, `delete()`) must require `allow_all=True`.
-7. **Code Consistency**:
-   Follow PEP 8 conventions, maintain comprehensive type annotations, and ensure all existing and new unit tests pass before submitting changes.
+1. Set the version in **four** places: `pyproject.toml`, `caddix/__init__.py` (`__version__`), the `caddix` entry in `uv.lock`, and `.caddix_agent_context.json`.
+2. Move the CHANGELOG entries from `Unreleased` to the new version with its date.
+3. Work happens on `develop`; the maintainer merges into `main`.
+4. Tagging `v<version>` (or publishing a GitHub release) triggers `.github/workflows/publish.yml`, which publishes to PyPI via trusted publishing.
+
+---
+
+## 7. Documentation
+
+| File | Audience | Keep in sync when |
+|---|---|---|
+| `README.md` | first-time visitors | features or installation change |
+| `docs/USER_GUIDE.md` | users, beginner-friendly | any user-visible behavior changes |
+| `docs/API_REFERENCE.md` | users needing exact details | any signature, return value or error changes |
+| `docs/ARCHITECTURE.md` | contributors | internals change |
+| `docs/AI_CONTEXT.md` | AI assistants and coding agents | anything above changes |
+| `CHANGELOG.md` | everyone | every user-visible change |
+
+Use GitHub alert blocks (`> [!NOTE]`, `> [!TIP]`, `> [!IMPORTANT]`, `> [!WARNING]`, `> [!CAUTION]`) for information readers must not miss, and keep headings plain (no emoji) so anchors and AI tools work reliably.
