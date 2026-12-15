@@ -1,6 +1,7 @@
 import os
 import runpy
 import tempfile
+import types
 import time
 import threading
 import unittest
@@ -267,6 +268,75 @@ class TestConfigAndPool(unittest.TestCase):
             runpy.run_path(path, run_name='app_main')
         with caddix.DatabaseSession('dup_import') as db:
             self.assertEqual(db.execute_fetchscalar("SELECT 1"), 1)
+
+    def test_module_with_row_factory_imported_twice(self):
+        # class_row(User) is a new function each time, and the second run defines User again
+        source = ("from dataclasses import dataclass\n"
+                  "import caddix\n"
+                  "from psycopg.rows import class_row\n"
+                  "@dataclass\n"
+                  "class User:\n"
+                  "    id: int\n"
+                  "    name: str\n"
+                  "caddix.Setup(name='dup_rowfactory', databasename='caddix', hostname='localhost',\n"
+                  "             username='caddix', password='caddix', default_rowfactory=class_row({cls}))\n")
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, 'app_rf.py')
+            with open(path, 'w') as f:
+                f.write(source.format(cls='User'))
+            Configs._configs.pop('dup_rowfactory', None)
+            runpy.run_path(path, run_name='__main__')
+            runpy.run_path(path, run_name='app_rf')
+            with caddix.DatabaseSession('dup_rowfactory') as db:
+                row = db.execute_fetchone("SELECT 1 AS id, 'a' AS name")
+                self.assertEqual((type(row).__name__, row.id, row.name), ('User', 1, 'a'))
+            # A different class is still a conflict
+            with open(path, 'w') as f:
+                f.write(source.replace("class User:", "class Order:").format(cls='Order'))
+            with self.assertRaises(caddix.CaddixSessionError) as ctx:
+                runpy.run_path(path, run_name='app_rf')
+            self.assertIn('(default_rowfactory/cursor_factory)', str(ctx.exception))
+
+    def test_row_factory_comparison(self):
+        from caddix.config import _callable_key
+        from dataclasses import dataclass
+        import functools
+        from psycopg.rows import class_row, kwargs_row
+
+        @dataclass
+        class A:
+            x: int
+
+        @dataclass
+        class B:
+            x: int
+
+        def f(**kw):
+            return kw
+
+        def g(**kw):
+            return dict(kw)
+
+        same = [(class_row(A), class_row(A)), (kwargs_row(f), kwargs_row(f)), (dict_row, dict_row),
+                (functools.partial(class_row, A), functools.partial(class_row, A))]
+        different = [(class_row(A), class_row(B)), (kwargs_row(f), kwargs_row(g)), (dict_row, tuple_row),
+                     ((lambda cur: 1), (lambda cur: 2))]
+        for a, b in same:
+            self.assertEqual(_callable_key(a), _callable_key(b))
+        for a, b in different:
+            self.assertNotEqual(_callable_key(a), _callable_key(b))
+
+    def test_connection_errors_are_wrapped(self):
+        fresh_setup(name='unreachable', databasename='caddix', hostname='127.0.0.1', port=1,
+                    username='caddix', password='very-secret-pw', connect_timeout=2, verbose=True)
+        with self.assertRaises(caddix.CaddixError) as ctx:
+            caddix.DatabaseSession('unreachable')
+        self.assertIsInstance(ctx.exception.orig, psycopg.OperationalError)
+        self.assertNotIn('very-secret-pw', str(ctx.exception))  # never the DSN, even with verbose
+        with self.assertRaises(caddix.CaddixError) as ctx:
+            PGPool.single_connect(types.SimpleNamespace(configname='unreachable'))
+        self.assertIsInstance(ctx.exception.orig, psycopg.OperationalError)
+        self.assertNotIn('very-secret-pw', str(ctx.exception))
 
     def test_setup_without_databasename(self):
         before = dict(Configs.configs)

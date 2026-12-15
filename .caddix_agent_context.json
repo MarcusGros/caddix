@@ -5,14 +5,16 @@
   "guidelines_and_rules": {
     "no_pokemon_exceptions": "STRICTLY FORBIDDEN: Never catch broad exceptions ('except Exception:', 'except (psycopg.Error, Exception):', catch-them-all). Always catch explicit, narrow exception types (e.g. psycopg.Error, queue.Empty, queue.Full).",
     "default_verbose": "verbose must default to False. Parameters are only logged or put into error messages when verbose=True.",
-    "one_setup_per_name": "A profile name keeps its first registration (one pool per name). A second Setup with the same name and identical settings is a no-op; different settings and direct item assignment (Setup()[name] = ...) raise CaddixSessionError.",
+    "one_setup_per_name": "A profile name keeps its first registration (one pool per name). A second Setup with the same name and identical settings is a no-op; different settings and direct item assignment (Setup()[name] = ...) raise CaddixSessionError. Row factories are compared via config._callable_key (qualname, code object, closure contents; classes by qualname; module names ignored).",
     "underscore_rule": "Only keyword arguments lose one leading underscore; dicts (values=, where=, batch rows) are used verbatim.",
     "destructive_safety": "update() and delete() without where kwargs require allow_all=True.",
     "sql_building": "Build SQL only with psycopg.sql.Identifier and named placeholders; never format identifiers or values into strings.",
     "row_factory_hygiene": "Methods that change cur.row_factory must restore it in a finally block.",
     "documentation": "New public DatabaseSession methods must be documented in docs/USER_GUIDE.md, docs/API_REFERENCE.md and CHANGELOG.md.",
     "per_process_pools": "Pools are per process: after fork() the child gets empty PGPool.queues (os.register_at_fork) and detaches inherited connections (fd -> os.devnull, then close) without touching the parent's server sessions. PGPool/DatabaseSession remember their pid; a session used in another process raises CaddixSessionError and its close() skips rollback. Never use or close an inherited connection normally.",
-    "close_all": "PGPool.close_all(configname=None) closes idle pooled connections (returns count); registered with atexit. In Litestar use on_shutdown=[lambda: caddix.PGPool.close_all()] (Litestar passes the app to hooks with a parameter)."
+    "close_all": "PGPool.close_all(configname=None) closes idle pooled connections (returns count); registered with atexit. In Litestar use on_shutdown=[lambda: caddix.PGPool.close_all()] (Litestar passes the app to hooks with a parameter).",
+    "connection_errors": "Connection failures (PGPool acquire, single_connect) raise CaddixError (orig = psycopg error), never verbose (DSN holds the password).",
+    "fetch_after_close": "All fetch* methods call _require_open(): CaddixSessionError after close() or in another process."
   },
   "modules": {
     "caddix": {

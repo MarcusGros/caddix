@@ -219,12 +219,14 @@ class DatabaseSession:
 
     def fetchone(self):
         """Fetch the next row, or None if exhausted or no result is available."""
+        self._require_open()
         if not self.cur.description:
             return None
         return self.cur.fetchone()
 
     def fetchall(self):
         """Fetch all remaining rows, or an empty list if there is no result."""
+        self._require_open()
         if not self.cur.description:
             return []
         return self.cur.fetchall()
@@ -234,6 +236,7 @@ class DatabaseSession:
 
         Result sets without rows contribute nothing; returns [] if there is no result.
         """
+        self._require_open()
         rows = []
         while True:
             if self.cur.description:
@@ -243,6 +246,7 @@ class DatabaseSession:
 
     def fetchmany(self, size):
         """Fetch up to ``size`` remaining rows, or [] if there is no result."""
+        self._require_open()
         if not self.cur.description:
             return []
         return self.cur.fetchmany(size)
@@ -253,6 +257,7 @@ class DatabaseSession:
         Temporarily uses psycopg's scalar row factory and restores the previous
         factory even if fetching fails. SQL NULL also yields None.
         """
+        self._require_open()
         if not self.cur.description:
             return None
         factory = self.cur.row_factory
@@ -267,6 +272,7 @@ class DatabaseSession:
 
         Temporarily uses tuple rows and restores the previous row factory.
         """
+        self._require_open()
         if not self.cur.description:
             return []
         factory = self.cur.row_factory
@@ -283,6 +289,7 @@ class DatabaseSession:
         Later duplicate keys overwrite earlier ones. Rows must unpack into two
         values and keys must be hashable. The previous row factory is restored.
         """
+        self._require_open()
         if not self.cur.description:
             return {}
         factory = self.cur.row_factory

@@ -8,7 +8,7 @@ import psycopg
 from psycopg.pq import TransactionStatus
 
 from .config import Configs
-from .errors import CaddixSessionError
+from .errors import CaddixError, CaddixSessionError
 
 
 class PGPool:
@@ -32,7 +32,7 @@ class PGPool:
 
     :param configname: Registered profile name.
     :raises CaddixSessionError: If the profile is not registered.
-    :raises psycopg.Error: If opening a new connection fails; errors are not wrapped.
+    :raises CaddixError: If opening a new connection fails; ``orig`` holds the psycopg error.
 
     :ivar configname: The name of the configuration to use for the database connection.
     :type configname: str
@@ -103,7 +103,7 @@ class PGPool:
                 self.expire = expire
                 break
             except queue.Empty:
-                self.con = psycopg.connect(conninfo=dsn)
+                self.con = _connect(dsn)
                 self.expire = time.time() + ttl
                 break
 
@@ -178,8 +178,19 @@ class PGPool:
                 _detach(con)
 
     def single_connect(self):
-        """Open an independent, unpooled connection; the caller must close it."""
-        return psycopg.connect(conninfo=Configs.configs[self.configname]['dsn'])
+        """Open an independent, unpooled connection; the caller must close it.
+
+        :raises CaddixError: If connecting fails; ``orig`` holds the psycopg error.
+        """
+        return _connect(Configs.configs[self.configname]['dsn'])
+
+
+def _connect(dsn):
+    """Open a connection; wrap failures in CaddixError (never verbose: the DSN holds the password)."""
+    try:
+        return psycopg.connect(conninfo=dsn)
+    except psycopg.Error as e:
+        raise CaddixError(e, None, None) from None
 
 
 def _detach(con):

@@ -1,3 +1,4 @@
+import functools
 import inspect
 import threading
 from types import MappingProxyType
@@ -113,7 +114,10 @@ class Configs:
         """Return the Setup parameter names whose values differ between two profiles."""
         old_dsn, new_dsn = conninfo_to_dict(old['dsn']), conninfo_to_dict(new['dsn'])
         keys = [key for key in sorted(old_dsn.keys() | new_dsn.keys()) if old_dsn.get(key) != new_dsn.get(key)]
-        keys += [key for key in new if key not in ('dsn', 'dbname', 'user') and old.get(key) != new[key]]
+        keys += [key for key in new if key not in ('dsn', 'dbname', 'user', 'default_rowfactory')
+                 and old.get(key) != new[key]]
+        if _callable_key(old['default_rowfactory']) != _callable_key(new['default_rowfactory']):
+            keys.append('default_rowfactory')
         return [cls._PARAM_NAMES.get(key, key) for key in keys]
 
     def __getitem__(self, item):
@@ -133,3 +137,32 @@ class Configs:
 
     def get(self, item, default=None):
         return self.configs.get(item, default)
+
+
+def _callable_key(obj, depth=0):
+    """Describe a row factory by name, code and closure instead of identity.
+
+    ``class_row(User)`` creates a new function on every call, and a module run
+    twice (as ``__main__`` and by its name) defines ``User`` again. Both must
+    count as the same setting, while ``class_row(Order)`` or a factory with
+    different code must not. Module names are ignored on purpose: they differ
+    between ``__main__`` and the imported module.
+    """
+    if depth > 4:
+        return ('deep',)
+    if isinstance(obj, type):
+        return ('class', obj.__qualname__)
+    if isinstance(obj, functools.partial):
+        return ('partial', _callable_key(obj.func, depth + 1),
+                tuple(_callable_key(arg, depth + 1) for arg in obj.args),
+                tuple(sorted((k, _callable_key(v, depth + 1)) for k, v in obj.keywords.items())))
+    code = getattr(obj, '__code__', None)
+    if code is not None:
+        cells = []
+        for cell in obj.__closure__ or ():
+            try:
+                cells.append(_callable_key(cell.cell_contents, depth + 1))
+            except ValueError:  # empty cell
+                cells.append(('empty',))
+        return ('function', obj.__qualname__, code, tuple(cells))
+    return ('value', obj)

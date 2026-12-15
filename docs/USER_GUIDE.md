@@ -166,7 +166,7 @@ Caddix manages connections via a thread-safe `queue.Queue` backed pool.
   ```
   Creating a `PGPool` checks out a pooled connection; the `with` block returns it.
 - **Closing Idle Connections**: `caddix.PGPool.close_all()` closes the idle connections of all profiles, `close_all('name')` those of one profile, and returns how many were closed. Connections used by an open session are not affected; they return to the pool when the session ends, and the pool refills on demand. It runs automatically when the interpreter exits, so pooled connections end cleanly. Call it yourself in a framework shutdown hook if you want to close them earlier, e.g. Litestar `on_shutdown=[lambda: caddix.PGPool.close_all()]`. Wrap it in a `lambda`: Litestar passes the app object to hooks that accept an argument, which `close_all` would take as a profile name.
-- **One Pool per Profile**: Each profile name owns exactly one pool and keeps the settings of its first registration. Calling `Setup` again with the same name and **identical** settings does nothing, so code that runs more than once is safe (see [Web Frameworks & Repeated Setup](#web-frameworks--repeated-setup)). A second `Setup` with the same name but **different** settings raises `CaddixSessionError` naming the differing parameters (never their values); register other settings under another name. Assigning a profile directly via `Setup()['name'] = {...}` raises too. `Setup.configs` and every profile in it are read-only.
+- **One Pool per Profile**: Each profile name owns exactly one pool and keeps the settings of its first registration. Calling `Setup` again with the same name and **identical** settings does nothing, so code that runs more than once is safe (see [Web Frameworks & Repeated Setup](#web-frameworks--repeated-setup)). Row factories count as identical when name, code and the classes or functions they use match, so `class_row(User)` registered twice is fine, also when the module defining `User` runs twice. A second `Setup` with the same name but **different** settings raises `CaddixSessionError` naming the differing parameters (never their values); register other settings under another name. Assigning a profile directly via `Setup()['name'] = {...}` raises too. `Setup.configs` and every profile in it are read-only.
 
 ---
 
@@ -210,7 +210,7 @@ finally:
     db.close()   # rolls back anything uncommitted and returns the connection to the pool
 ```
 
-After `close()` the session is finished: further calls raise `CaddixSessionError`, because the connection may already belong to another session.
+After `close()` the session is finished: further calls, including the `fetch*` methods, raise `CaddixSessionError`, because the connection may already belong to another session.
 
 ### Transaction Lifetime
 
@@ -829,7 +829,7 @@ Connection errors may show `�` if Psycopg decodes a message with the wrong enc
 
 If PostgreSQL reports too many connections, check the server and role connection limits as well as other processes using the database. `max_connections` only limits how many idle connections Caddix keeps; it does not limit simultaneous connections. Idle connections are checked for expiry when acquired again.
 
-Errors during SQL execution (such as syntax errors or constraint violations) are wrapped in a `CaddixError`. Errors while opening a connection are raised directly by Psycopg.
+Errors during SQL execution (such as syntax errors or constraint violations) and errors while opening a connection (server unreachable, wrong password, `too many clients`) are wrapped in a `CaddixError`; `e.orig` holds the original Psycopg exception, e.g. `psycopg.OperationalError`. Connection error messages never contain the connection string, even with `verbose=True`.
 
 By default, `verbose=False` is set to prevent SQL queries and sensitive parameters from unintentionally leaking into application logs or production outputs.
 

@@ -15,6 +15,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 - `Setup` with an already registered name and identical settings is a no-op; different settings still raise.
+- Connection errors are raised as `CaddixError` (original psycopg error in `orig`). Code catching `psycopg.OperationalError` on connect must catch `CaddixError` instead.
+- `fetch*` methods raise `CaddixSessionError` after `close()` instead of returning empty results.
 
 ### Documentation
 - `exists()` in an aborted transaction and `tabledesc()` for a missing table.

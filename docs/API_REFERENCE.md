@@ -67,7 +67,7 @@ caddix.Setup(
 - `pre_ping` *(bool, optional)*: Test each pooled connection with `SELECT 1` before handing it out; a connection closed by the server is replaced. One extra round trip per session. Default: `False`.
 
 ### Registration rules:
-- Each `name` keeps the settings of its first registration and owns exactly one connection pool. A second `Setup` call with an existing name and identical settings does nothing; with different settings it raises `CaddixSessionError` listing the differing parameter names (values, e.g. passwords, are never shown).
+- Each `name` keeps the settings of its first registration and owns exactly one connection pool. A second `Setup` call with an existing name and identical settings does nothing (row factories are compared by name, code and the classes/functions they use, so `class_row(User)` twice is identical); with different settings it raises `CaddixSessionError` listing the differing parameter names (values, e.g. passwords, are never shown).
 - `Setup()` without any arguments registers nothing and only gives read access (see below). Passing settings without `databasename` raises `CaddixSessionError`.
 - A `Setup` instance supports read access to all profiles (`setup['name']`, `'name' in setup`, `len(setup)`, `setup.get('name')`). Item assignment (`setup['name'] = {...}`) raises `CaddixSessionError`.
 - `Setup.configs` is a read-only view of all profiles, and each profile in it is read-only too. Writes raise `TypeError` (assignment) or `AttributeError` (`pop`, `update`, ...).
@@ -83,14 +83,14 @@ pool = caddix.PGPool(configname='default')
 ```
 
 ### Attributes & Methods:
-On creation, a `PGPool` takes an idle connection from the profile's queue. Candidates that are closed or broken, older than `ttl`, cannot be rolled back to idle, or (with `pre_ping=True`) fail `SELECT 1` are closed and skipped. If none is usable, a new connection is opened; the pool never waits.
+On creation, a `PGPool` takes an idle connection from the profile's queue. Candidates that are closed or broken, older than `ttl`, cannot be rolled back to idle, or (with `pre_ping=True`) fail `SELECT 1` are closed and skipped. If none is usable, a new connection is opened; the pool never waits. If opening fails, `CaddixError` is raised (`orig` is the psycopg error).
 
 An unknown profile name raises `CaddixSessionError`, as in `DatabaseSession`.
 
 - `configname`: Name of the configuration profile in use.
 - `con`: The active `psycopg.Connection` instance.
 - `expire`: Timestamp (`time.time()`) when the connection expires.
-- `single_connect()`: Creates and returns a new unpooled standalone connection. The caller must close it.
+- `single_connect()`: Creates and returns a new unpooled standalone connection. The caller must close it. Connection failures raise `CaddixError`.
 - `release(con, expire)`: Returns a connection to the idle queue; closes it instead if the queue is full. A connection acquired in another process (before a fork) is not pooled; only this process's handle is dropped.
 - `PGPool.close_all(configname=None) -> int` *(classmethod)*: Closes the idle connections of one profile, or of all profiles if `configname` is None, and returns how many were closed. Connections in use are not affected. An unregistered `configname` raises `CaddixSessionError`. Called automatically at interpreter exit.
 - Context Manager (`__enter__` / `__exit__`): Automatically checks in connection back into the queue upon exiting the block.
@@ -124,7 +124,7 @@ db.commit()
 ```
 
 #### `close()`
-Rolls back anything uncommitted and returns the connection to the pool; called automatically when leaving a `with` block. Calling it again does nothing. Afterwards the session no longer holds the connection (the pool may give it to another session), so `commit()`, `rollback()`, `execute()` and the helpers raise `CaddixSessionError`.
+Rolls back anything uncommitted and returns the connection to the pool; called automatically when leaving a `with` block. Calling it again does nothing. Afterwards the session no longer holds the connection (the pool may give it to another session), so `commit()`, `rollback()`, `execute()`, the `fetch*` methods and the helpers raise `CaddixSessionError`.
 
 ---
 
@@ -455,7 +455,7 @@ with caddix.DatabaseSession(cursor_factory=caddix.namedtuple_row) as db:
 Both classes live in `caddix.errors` and are exported as `caddix.CaddixError` and `caddix.CaddixSessionError`.
 
 - `CaddixError(orig: Exception, stm: str, params: dict, verbose: bool = False)`:
-  Raised when an executed SQL statement encounters a database or driver error. When `verbose=True`, it includes the executed query string and parameter values; when `verbose=False` (default), only sanitized error details are formatted.
+  Raised when an executed SQL statement or opening a connection encounters a database or driver error; `orig` holds the original psycopg exception. Connection errors never include the connection string. When `verbose=True`, it includes the executed query string and parameter values; when `verbose=False` (default), only sanitized error details are formatted.
 - `CaddixSessionError`:
   Raised for logical or operational errors in session usage (e.g. registering a profile name twice with `Setup`, `delete()`/`update()` without filters and without `allow_all=True`, missing required keys in batch updates or invalid arguments).
 

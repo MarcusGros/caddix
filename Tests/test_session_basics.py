@@ -281,7 +281,9 @@ class TestSessionBasics(unittest.TestCase):
             for call in (stale.commit, stale.rollback, lambda: stale.execute("SELECT 1"),
                          lambda: stale.select_all('test_session_table'),
                          lambda: stale.exists('test_session_table'),
-                         lambda: stale.insert_batch('test_session_table', [{'title': 'x'}])):
+                         lambda: stale.insert_batch('test_session_table', [{'title': 'x'}]),
+                         stale.fetchone, stale.fetchall, stale.fetchall_results, lambda: stale.fetchmany(1),
+                         stale.fetchscalar, stale.fetchlist, stale.fetchdict):
                 with self.assertRaises(caddix.CaddixSessionError):
                     call()
         finally:
