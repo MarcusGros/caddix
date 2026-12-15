@@ -3,6 +3,7 @@ import unittest
 
 import psycopg
 from psycopg.rows import tuple_row
+from psycopg.pq import TransactionStatus
 
 import caddix
 from testhelpers import fresh_setup
@@ -203,6 +204,20 @@ class TestSessionBasics(unittest.TestCase):
             db.commit()
         with DatabaseSession() as db:
             self.assertTrue(db.exists('test_session_table', title='Uncommitted'))
+
+    def test_exists_in_aborted_transaction_raises_and_keeps_state(self):
+        # No silent rollback: an aborted transaction stays aborted until the caller rolls back.
+        with DatabaseSession() as db:
+            with self.assertRaises(CaddixError) as ctx:
+                db.execute("SELECT 1/0")
+            self.assertIsInstance(ctx.exception.orig, psycopg.errors.DivisionByZero)
+            for table in ('test_session_table', 'non_existent_table_xyz'):
+                with self.assertRaises(CaddixError) as ctx:
+                    db.exists(table)
+                self.assertIsInstance(ctx.exception.orig, psycopg.errors.InFailedSqlTransaction)
+                self.assertEqual(db.con.info.transaction_status, TransactionStatus.INERROR)
+            db.rollback()
+            self.assertTrue(db.exists('test_session_table'))
 
     def test_debug_logging_hides_params_unless_verbose(self):
         fresh_setup(databasename='caddix', hostname='localhost', username='caddix', password='caddix',

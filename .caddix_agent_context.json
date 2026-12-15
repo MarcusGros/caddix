@@ -1,6 +1,6 @@
 {
   "project": "caddix",
-  "version": "1.2.0",
+  "version": "1.2.1",
   "description": "PostgreSQL helper library for Python on psycopg 3 (named profiles, queue-based connection pool with TTL, rollback-by-default sessions, SQL-free SELECT/CRUD, batch operations, stored functions and procedures)",
   "guidelines_and_rules": {
     "no_pokemon_exceptions": "STRICTLY FORBIDDEN: Never catch broad exceptions ('except Exception:', 'except (psycopg.Error, Exception):', catch-them-all). Always catch explicit, narrow exception types (e.g. psycopg.Error, queue.Empty, queue.Full).",

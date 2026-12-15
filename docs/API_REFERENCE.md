@@ -407,7 +407,7 @@ res = db.call_proc('calculate_stats', 5, 10, None, None)  # {'sum': 15, 'prod': 
 
 #### `exists(tablename: str, where: dict = None, **kwargs) -> bool`
 Efficiently tests whether at least one row matches the given conditions.
-Returns `False` if the table does not exist. Inside an open transaction the check runs under a savepoint, so a missing table does not discard earlier uncommitted changes.
+Returns `False` if the table does not exist. Inside an open transaction the check runs under a savepoint, so a missing table does not discard earlier uncommitted changes. After a failed statement the transaction is aborted: `exists()` then raises `CaddixError` (`InFailedSqlTransaction`) like any other query until you call `rollback()`.
 ```python
 if db.exists('users', email='alice@example.com'):
     print("User already exists")
@@ -418,6 +418,7 @@ Retrieves column metadata for an ordinary or partitioned table directly from Pos
 - Provides column name, type, length, nullability, primary key, unique constraint, foreign key, and default values.
 - `asdict=True`: Returns a dictionary indexed by column names.
 - `asdict=False`: Returns a list of column metadata dictionaries.
+- A missing table returns `[]` (or `{}` with `asdict=True`), no error.
 
 ```python
 desc = db.tabledesc('users', asdict=True)

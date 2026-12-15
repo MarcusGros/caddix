@@ -683,7 +683,9 @@ class DatabaseSession:
 
         An undefined table returns False. Inside an open transaction the check
         runs under a savepoint, so a missing table does not discard earlier
-        uncommitted changes. Other execution errors propagate as ``CaddixError``.
+        uncommitted changes. Other execution errors propagate as ``CaddixError``;
+        after a failed statement the transaction is aborted and ``exists()``
+        raises like every other query until ``rollback()`` is called.
         """
         self._require_open()
         in_txn = self.con.info.transaction_status == TransactionStatus.INTRANS
@@ -722,7 +724,7 @@ class DatabaseSession:
         :returns: Dict rows with name, type, length, notnull, primarykey,
             uniquekey, foreignkey and default; or a dict keyed by name with
             those fields except name. Exactly one row per column, in column
-            order; dropped columns are excluded. No matches yield [] or {}.
+            order; dropped columns are excluded. A missing table yields [] or {}.
         :raises CaddixError: If the catalog query fails.
         """
         factory = self.cur.row_factory

@@ -762,7 +762,7 @@ with caddix.DatabaseSession() as db:
         print("An account with this email already exists.")
 ```
 
-If the table does not exist, `exists()` returns `False`. Inside a transaction with uncommitted changes it uses a savepoint, so those changes are kept.
+If the table does not exist, `exists()` returns `False`. Inside a transaction with uncommitted changes it uses a savepoint, so those changes are kept. After a failed statement the transaction is aborted, so `exists()` raises `CaddixError` like any other query until you call `db.rollback()`.
 
 ### Inspect Table Structure (`tabledesc`)
 
@@ -778,6 +778,8 @@ with caddix.DatabaseSession() as db:
     print("Is email nullable?", not schema['email']['notnull'])
     print("Default value for created_at:", schema['created_at']['default'])
 ```
+
+If the table does not exist, `tabledesc()` returns `[]` (or `{}` with `asdict=True`) instead of raising.
 
 ---
 
